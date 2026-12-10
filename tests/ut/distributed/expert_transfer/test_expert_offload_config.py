@@ -357,17 +357,19 @@ def test_topology_requires_static_ep(field):
         resolve_expert_offload_topology(make_global_config(), vc.parallel_config)
 
 
-@pytest.mark.parametrize("tp,dp", [(1, 1), (1, 2), (2, 1), (1, 4), (4, 1)])
-def test_global_topology_never_enters_single_worker_runtime(tp, dp):
+@pytest.mark.parametrize("tp,dp", [(1, 1), (1, 2), (2, 1), (1, 3), (3, 1), (1, 4), (4, 1), (1, 8), (8, 1)])
+def test_global_runtime_accepts_single_axis_distributed_topologies(tp, dp):
     vc, ac = make_configs()
     vc.parallel_config.tensor_parallel_size, vc.parallel_config.data_parallel_size = tp, dp
     vc.parallel_config.enable_expert_parallel = True
     config = make_global_config()
-    # Pure topology validation succeeds, but the actual startup path must fail.
     resolve_expert_offload_topology(config, vc.parallel_config)
     ac.expert_offload_config = config
-    with pytest.raises(ValueError, match="distributed storage, transfer, and dispatch are not implemented yet"):
-        AscendConfig.derive_and_validate(ac, vc)
+    if tp * dp > 1:
+        validate_expert_offload_config(config, vc, ac)
+    else:
+        with pytest.raises(ValueError, match="use host_storage.mode=local for a single worker"):
+            AscendConfig.derive_and_validate(ac, vc)
 
 
 @pytest.mark.parametrize(
@@ -431,3 +433,22 @@ def test_global_canonical_owner_requires_linear_placement(placement):
     vc.parallel_config.expert_placement_strategy = placement
     with pytest.raises(ValueError, match="expert_placement_strategy=linear"):
         resolve_expert_offload_topology(config, vc.parallel_config)
+
+
+
+@pytest.mark.parametrize('tp,dp', [(2, 1), (1, 2)])
+def test_global_runtime_requires_eager_and_static_workers(tp, dp):
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+    vc, ac = make_configs()
+    vc.parallel_config.tensor_parallel_size, vc.parallel_config.data_parallel_size = tp, dp
+    vc.parallel_config.enable_expert_parallel = True
+    config = make_global_config()
+    vc.model_config.enforce_eager = False
+    vc.compilation_config = SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE)
+    with pytest.raises(ValueError, match='requires enforce_eager=True'):
+        validate_expert_offload_config(config, vc, ac)
+    vc.model_config.enforce_eager = True
+    vc.parallel_config.enable_fault_tolerance = True
+    with pytest.raises(ValueError, match='without fault tolerance'):
+        validate_expert_offload_config(config, vc, ac)

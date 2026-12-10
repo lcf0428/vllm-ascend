@@ -6,7 +6,7 @@ or NPU kernel execution. Full runner tests remain part of the hardware gate.
 """
 
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -347,3 +347,60 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     assert cls().apply(layer, x, logical_weights, logical) is x
     binding.prepare.assert_called_once_with(layer, logical, logical_weights)
     assert context.moe_comm_method is original_comm
+
+
+
+@pytest.mark.parametrize("tp,dp", [(2, 1), (1, 2), (4, 1), (1, 4), (8, 1), (1, 8)])
+def test_global_production_binding_receives_runtime_owner_and_namespace(quant_methods, monkeypatch, tp, dp):
+    from vllm_ascend.distributed.expert_transfer.expert_offload_config import ExpertOffloadTopology
+    from vllm_ascend.distributed.expert_transfer.global_store.types import ExpertLayerKey
+
+    q = quant_methods
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=2, host_storage={"mode": "global_sharded"})
+    q.state.config = config
+    parallel = SimpleNamespace(
+        tensor_parallel_size=tp,
+        data_parallel_size=dp,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_expert_parallel=True,
+    )
+    monkeypatch.setattr(
+        "vllm.config.get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=SimpleNamespace(model="/models/target"), parallel_config=parallel))
+    monkeypatch.setattr("vllm.distributed.get_ep_group", lambda: SimpleNamespace(rank_in_group=tp * dp - 1))
+    layer = q.make_layer()
+    q.binding.assert_called_once_with(
+        layer,
+        q.scheme,
+        config,
+        topology=ExpertOffloadTopology(tp, dp),
+        ep_rank=tp * dp - 1,
+        layer_key=ExpertLayerKey("/models/target", "backbone", "experts"),
+    )
+
+
+@pytest.mark.parametrize("mode", ["disabled", "local", "global"])
+@pytest.mark.parametrize("dummy", [False, True])
+def test_execute_keeps_dp_coordination_for_global_offload_only(load_hook_class, monkeypatch, mode, dummy):
+    manager = None if mode == "disabled" else ExpertOffloadManager()
+    runner, _ = make_runner(load_hook_class, manager=manager)
+    if mode == "global":
+        runner.ascend_config.expert_offload_config = ExpertOffloadConfig(enabled=True, num_device_experts=2,
+                                                                         host_storage={"mode": "global_sharded"})
+    skipped = []
+
+    @contextmanager
+    def skip_coordination():
+        skipped.append(True)
+        yield
+
+    namespace = type(runner).execute_model.__globals__
+    monkeypatch.setitem(namespace, "should_skip_allreduce_across_dp_group", lambda _config: True)
+    monkeypatch.setitem(namespace, "requires_lmhead_dp_sync", lambda _config: False)
+    monkeypatch.setitem(namespace, "skip_dp_coordination", skip_coordination)
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=1, num_scheduled_tokens={"request": 1},
+                                       has_prefill=False)
+    runner.execute_model(scheduler_output, dummy_run=dummy)
+    assert skipped == ([] if mode == "global" else [True])

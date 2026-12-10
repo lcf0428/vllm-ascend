@@ -17,9 +17,9 @@ remains a per-worker capacity. Cache placement does not change canonical ownersh
 The single-worker path uses this separation in production. Global source lookup,
 publication validation and nonzero-owner pools are implemented as process-local
 building blocks. The [deterministic planner and global LRC adapter](expert_offload_planning.md)
-are also implemented. Distributed bootstrap, transport, READY agreement and
-dispatch integration are pending. The startup guard for `global_sharded` remains;
-`LayerOffloadBinding.prepare` also refuses EP>1 dispatch.
+are also implemented. The [multi-worker eager coordinator](expert_offload_eager.md)
+supplies process-shared bootstrap, bounded staging, READY and AllToAll dispatch.
+An EP binding requires an initialized coordinator before it can dispatch.
 
 ## Configuration
 
@@ -28,7 +28,7 @@ Keep using the typed [expert offload configuration](../../user_guide/configurati
 
 - `host_storage.mode="local"` remains the default: TP=DP=1 with EP disabled.
 - `host_storage.mode="global_sharded"` describes fixed static EP ownership.
-  Startup still rejects it until distributed execution is complete.
+  Startup admits TP>1/DP1 and TP1/DP>1 eager execution in one container.
 - `num_device_experts=S` controls resident slots, not the Host shard or owner pool.
   Global capacity is `P*S`; require `top_k <= P*S < E`.
 - Global ownership requires `E % P == 0` and upstream
@@ -133,8 +133,9 @@ padding and scales without repeating quantization conversion.
 
 A binding validates that every changed slot has a matching load and that the
 load plan agrees with the proposed mapping. It publishes its local map only after
-the synchronous copy succeeds. Distributed all-rank READY/commit remains a
-separate future protocol.
+the synchronous copy succeeds. Distributed execution calls materialize and
+commit separately, with all-rank READY between them; failed loads poison the
+coordinator until the workers restart.
 
 The complete owner pool allocates `E/P` rows per buffer, never `E` global rows.
 For each resident `(slot, expert_id)`:
@@ -174,7 +175,7 @@ The new tests cover:
 | Native regions | shifted chunk views, short tails, physical padding, bounds and malformed rows |
 | Directory | all-owner coverage, duplicate/missing owners, native fields, namespaces, layout agreement, overlapping fields |
 | Providers | lookup before seal, allocation retention, compatible attachment, unmapped foreign experts |
-| Integration | MXFP4/MXFP8; TP2/DP1 and TP1/DP2; mixed, all-foreign and all-owned residents |
+| Integration | MXFP4/MXFP8; TP-only and DP-only with real 2/3/4/8-rank Gloo exchanges; mixed, all-foreign and all-owned residents |
 | Owner pool | owner-local output order, D2D filtering, exact H2D/D2D byte counts and reuse |
 | Failure | invalid copy/storage/slot plans rejected before writes; mapping unchanged on failed loads |
 | Regression | existing eager, graph callback, DSpark, LRC and two-buffer lifecycle tests |
@@ -184,7 +185,7 @@ correctness. Hardware validation remains required before enabling global runtime
 
 1. Validate actual EP membership/rank order against native checkpoint ownership.
 2. Compare owner and resident bytes after H2D for every native field and format.
-3. Compare eager outputs with offload disabled for TP1/DP2 and TP2/DP1.
+3. Compare eager outputs with offload disabled for both topology families, including TP1/DP4 and TP4/DP1.
 4. Exercise zero-token and zero-miss ranks, all-rank failure/READY and no partial commit.
 5. Verify prefill/decode and graph/eager transitions after global routing exists.
 6. Measure Host PSS/pinned memory, NPU pool residency and shutdown drain before

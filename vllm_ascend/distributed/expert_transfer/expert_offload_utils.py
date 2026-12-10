@@ -30,6 +30,11 @@ class ExpertMapBuffer:
         for slot, expert_id in enumerate(slot_to_expert):
             self._host_array[expert_id] = slot
 
+    def update_global(self, log2phy: tuple[int, ...]) -> None:
+        if len(log2phy) != self.host_map.numel():
+            raise ValueError("global logical map has the wrong expert vocabulary")
+        self._host_array[:] = log2phy
+
     def remap(self, topk_ids: torch.Tensor) -> torch.Tensor:
         self.device_map.copy_(self.host_map, non_blocking=True)
         return self.device_map[topk_ids.long()].to(topk_ids.dtype)
@@ -111,7 +116,23 @@ def expert_offload_weights(layer, ascend_config):
     from .expert_offload_method import ExpertOffloadMoEMethod
 
     layer.quant_method = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config, expert_offload_config)
-    layer._expert_offload_binding = LayerOffloadBinding(layer, layer.quant_method.quant_method, expert_offload_config)
+    binding_options = {}
+    if expert_offload_config.host_storage.mode == "global_sharded":
+        from vllm.config import get_current_vllm_config
+        from vllm.distributed import get_ep_group
+
+        from .expert_offload_config import resolve_expert_offload_topology
+        from .global_store.types import ExpertLayerKey
+
+        config = get_current_vllm_config()
+        binding_options = {
+            "topology": resolve_expert_offload_topology(expert_offload_config, config.parallel_config),
+            "ep_rank": get_ep_group().rank_in_group,
+            "layer_key": ExpertLayerKey(str(config.model_config.model), "backbone", layer.layer_name),
+        }
+    layer._expert_offload_binding = LayerOffloadBinding(
+        layer, layer.quant_method.quant_method, expert_offload_config, **binding_options
+    )
 
 
 def get_manager(model: torch.nn.Module | None) -> ExpertOffloadManager | None:
@@ -144,6 +165,16 @@ def prepare_batch(runner: NPUModelRunner, batch_state) -> None:
         is_dummy = runner.model_state.kvpp_is_dummy_run
         num_tokens = getattr(batch_state, "num_tokens", 0) if not has_prefill and not is_dummy else 0
         expert_offload_manager.prepare_cache_observation(num_tokens, has_prefill=has_prefill)
+        expert_offload_manager.prepare_eager_batch(
+            num_tokens=int(getattr(batch_state, "num_tokens", 0)),
+            has_prefill=bool(getattr(batch_state, "has_prefill", False)),
+            is_dummy=is_dummy or batch_state is None,
+        )
+
+
+def requires_dp_sync(ascend_config) -> bool:
+    config = getattr(ascend_config, "expert_offload_config", None)
+    return bool(config is not None and config.enabled and config.host_storage.mode == "global_sharded")
 
 
 def prepare_inputs(model: torch.nn.Module | None, input_batch) -> None:

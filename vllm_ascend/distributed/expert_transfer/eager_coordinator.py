@@ -1,0 +1,283 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Serialized static-EP eager execution: plan, materialize, READY, commit."""
+
+from __future__ import annotations
+
+import os
+import socket
+from dataclasses import dataclass
+from datetime import timedelta
+
+import torch
+import torch.distributed as dist
+
+from .expert_offload_utils import ExpertWeightView
+from .global_routing import RankRoutingSnapshot
+from .global_store.directory import CanonicalExpertDirectory
+from .global_store.provider import LocalExpertSourceProvider
+from .global_store.shared import MappedExpertShard, StagedExpertSourceProvider
+from .multi_card_planner import ExpertResidency
+
+CONTROL_TIMEOUT = timedelta(seconds=300)
+
+
+@dataclass(frozen=True)
+class EagerBatchState:
+    num_tokens: int = 0
+    has_prefill: bool = False
+    is_dummy: bool = True
+
+
+class ExpertOffloadControl:
+    """A job-owned Gloo group; never change or destroy the native EP group."""
+
+    def __init__(self, group, *, owns_group=False):
+        self.group = group
+        self.owns_group = owns_group
+        self.rank = dist.get_rank(group)
+        self.size = dist.get_world_size(group)
+        self.sequence = 0
+        self.failed = False
+
+    @classmethod
+    def from_runtime(cls, bindings):
+        from vllm.distributed import get_ep_group, get_tp_group
+
+        ep = get_ep_group()
+        first = bindings[0]
+        if ep.world_size != first.owner_layout.ep_size or ep.rank_in_group != first.owner_layout.ep_rank:
+            raise ValueError("runtime EP rank/size differs from canonical checkpoint ownership")
+        tp = get_tp_group()
+        if first.topology.tensor_parallel_size > 1 and list(tp.ranks) != list(ep.ranks):
+            raise ValueError("TP-only eager offload requires TP and EP to have identical rank order")
+        group = dist.new_group(ranks=ep.ranks, backend="gloo", timeout=CONTROL_TIMEOUT, use_local_synchronization=True)
+        return cls(group, owns_group=True)
+
+    def gather(self, stage, value):
+        if self.failed:
+            raise RuntimeError("expert offload control is failed; restart the workers")
+        packet = (self.sequence, stage, value)
+        self.sequence += 1
+        gathered = [None] * self.size
+        try:
+            dist.all_gather_object(gathered, packet, group=self.group)
+            if any(item[:2] != packet[:2] for item in gathered):
+                raise RuntimeError("expert offload ranks entered different layers or protocol rounds")
+        except BaseException:
+            self.failed = True
+            raise
+        return [item[2] for item in gathered]
+
+    def check(self, stage, failure=None):
+        failures = [value for value in self.gather(stage, failure) if value is not None]
+        if failures:
+            self.failed = True
+            raise RuntimeError("expert materialization failed: " + "; ".join(failures))
+
+    def close(self):
+        if self.owns_group:
+            dist.destroy_process_group(self.group)
+            self.owns_group = False
+
+
+class EagerExpertCoordinator:
+    """Own shared sources and globally committed maps for one backbone."""
+
+    def __init__(self, bindings, control):
+        self.bindings = list(bindings)
+        self.control = control
+        self.shards = []
+        self.previous = {}
+        self.staging = None
+        self.failed = False
+
+    @classmethod
+    def bootstrap(cls, bindings, control=None):
+        bindings = list(bindings)
+        control = control or ExpertOffloadControl.from_runtime(bindings)
+        runtime = cls(bindings, control)
+        try:
+            runtime._bootstrap()
+        except BaseException:
+            runtime.close()
+            raise
+        return runtime
+
+    def _bootstrap(self):
+        specs = []
+        for binding in self.bindings:
+            if binding.owner_layout.ep_size != self.control.size or binding.owner_layout.ep_rank != self.control.rank:
+                raise ValueError("binding canonical ownership differs from the control group")
+            specs.append(
+                (
+                    binding.layer_key,
+                    binding.topology,
+                    binding.num_experts,
+                    binding.num_slots,
+                    binding.top_k,
+                    tuple((name, item.layout) for name, item in binding.host_store.prepared.items()),
+                    tuple(
+                        (name, value) for name, value in vars(binding.lrc).items() if isinstance(value, (int, float))
+                    ),
+                )
+            )
+        identity = (socket.gethostname(), os.stat("/proc/self/ns/pid").st_ino, os.stat("/proc/self/ns/mnt").st_ino)
+        if any(item != (identity, specs) for item in self.control.gather("bootstrap", (identity, specs))):
+            raise ValueError("eager offload requires identical configuration and one container/PID namespace")
+        size = max(item.expert_bytes for binding in self.bindings for item in binding.host_store.prepared.values())
+        self.staging = torch.empty(
+            size, dtype=torch.uint8, device="cpu", pin_memory=self.bindings[0].device.type == "npu"
+        )
+        for binding in self.bindings:
+            local = None
+            failure = None
+            try:
+                local = MappedExpertShard.publish(binding.layer_key, binding.host_store)
+                self.shards.append(local)
+            except Exception as exc:
+                failure = self._failure(exc)
+            publications = self.control.gather(
+                ("publish", binding.layer_key), (failure, None if local is None else local.descriptor)
+            )
+            if any(item[0] for item in publications):
+                raise RuntimeError(
+                    "canonical owner publication failed: " + "; ".join(item[0] for item in publications if item[0])
+                )
+            provider = None
+            failure = None
+            try:
+                directory = CanonicalExpertDirectory(
+                    binding.layer_key, binding.num_experts, self.control.size, binding.adapter.output_names
+                )
+                for rank, (_, descriptor) in enumerate(publications):
+                    if descriptor.owner_layout.ep_rank != rank or descriptor.layer_key != binding.layer_key:
+                        raise ValueError("canonical manifest has a different layer or EP owner")
+                    shard = local if rank == self.control.rank else MappedExpertShard.open(descriptor)
+                    if shard is not local:
+                        self.shards.append(shard)
+                    directory.publish(binding.layer_key, shard)
+                directory.seal()
+                provider = StagedExpertSourceProvider(directory, self.staging)
+                binding.set_source_provider(provider)
+            except Exception as exc:
+                failure = self._failure(exc)
+            self.control.check(("mapped", binding.layer_key), failure)
+            # The shared mapping becomes the owner's canonical store as well.
+            # Do not retain a private pinned duplicate of every prepared shard.
+            binding.host_store.prepared = dict(local.prepared)
+            self.previous[binding.layer_name] = ExpertResidency.from_owner_shards(
+                binding.layer_key, binding.num_experts, self.control.size, binding.num_slots
+            )
+
+    def _failure(self, exc):
+        return f'rank={self.control.rank}: {type(exc).__name__}: {exc}'
+
+    def prepare(self, binding, layer, topk_ids, topk_weights):
+        if self.failed:
+            raise RuntimeError("eager expert weights may be partially overwritten; restart the workers")
+        try:
+            return self._prepare(binding, layer, topk_ids, topk_weights)
+        except BaseException:
+            # Preserving an old map cannot undo an in-place partial H2D.
+            self.failed = True
+            raise
+
+    def _prepare(self, binding, layer, topk_ids, topk_weights):
+        manager = binding.manager
+        batch = manager.eager_batch or EagerBatchState()
+        previous = self.previous[binding.layer_name]
+        snapshot = None
+        failure = None
+        real_rows = 0
+        try:
+            if topk_weights is None or topk_weights.shape != topk_ids.shape:
+                raise ValueError("eager offload requires matching route IDs and weights")
+            real_tokens = 0 if batch.is_dummy else batch.num_tokens
+            start = self.control.rank * topk_ids.shape[0] if binding.topology.tensor_parallel_size > 1 else 0
+            real_rows = max(0, min(topk_ids.shape[0], real_tokens - start))
+            ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long)
+            scores_cpu = topk_weights.detach().to(device="cpu", dtype=torch.float32)
+            snapshot = RankRoutingSnapshot.from_cpu(
+                self.control.rank, ids_cpu, num_tokens=real_rows, router_scores=scores_cpu
+            )
+            if any(not 0 <= eid < binding.num_experts for row in snapshot.topk_ids for eid in row):
+                raise ValueError("real routes contain an invalid logical expert")
+        except Exception as exc:
+            failure = self._failure(exc)
+        packets = self.control.gather(
+            ("routes", binding.layer_key), (failure, previous, snapshot, batch.has_prefill and real_rows > 0)
+        )
+        errors = [item[0] for item in packets if item[0]]
+        if errors:
+            raise RuntimeError("global expert routing failed: " + "; ".join(errors))
+        if any(item[1] != previous for item in packets):
+            raise RuntimeError("expert offload ranks disagree on the committed global residency")
+        snapshots = [item[2] for item in packets]
+        has_prefill = any(item[3] for item in packets)
+        use_full = has_prefill or not any(item.topk_ids for item in snapshots)
+        manager.has_prefill = has_prefill
+        placement = None
+        failure = None
+        try:
+            if not use_full:
+                placement = binding.plan_global_expert_loads(snapshots, previous)
+                use_full = not placement.fits_capacity
+        except Exception as exc:
+            failure = self._failure(exc)
+        proposals = self.control.gather(
+            ("plan", binding.layer_key), (failure, use_full, None if placement is None else placement.residency)
+        )
+        errors = [item[0] for item in proposals if item[0]]
+        if errors or any(item[1:] != proposals[0][1:] for item in proposals):
+            raise RuntimeError("global expert plans disagree or failed: " + "; ".join(errors))
+        weights = None
+        failure = None
+        try:
+            if use_full:
+                weights, _ = manager.full_pool.load_layer(binding)
+                manager.full_pool.drain()
+            else:
+                binding.materialize_resident(
+                    placement.per_rank_experts[self.control.rank], placement.local_loads(self.control.rank)
+                )
+                weights = binding.resident
+        except Exception as exc:
+            failure = self._failure(exc)
+        # Idle and zero-miss ranks must participate, before any map publication.
+        self.control.check(("ready", binding.layer_key), failure)
+        if use_full:
+            physical_count = binding.num_experts
+            padding_expert = 0
+        else:
+            binding.commit_resident(placement.per_rank_experts[self.control.rank])
+            self.previous[binding.layer_name] = placement.residency
+            binding.mapping.update_global(placement.log2phy)
+            physical_count = self.control.size * binding.num_slots
+            padding_expert = placement.per_rank_experts[0][0]
+        ids = topk_ids.clone()
+        weights_topk = topk_weights.clone()
+        if use_full:
+            # Preserve force-balanced profile routes instead of concentrating
+            # an entire dummy/profile batch on owner 0. All owner weights exist.
+            ids.clamp_(0, binding.num_experts - 1)
+        else:
+            ids[real_rows:] = padding_expert
+        weights_topk[real_rows:] = 0
+        if not use_full:
+            ids = binding.mapping.remap(ids)
+        comm = manager.get_comm(binding, layer.moe_config, physical_count)
+        view = ExpertWeightView(layer, weights)
+        view.global_num_experts = physical_count
+        view.local_num_experts = physical_count // self.control.size
+        view.moe_config = comm.moe_config if comm is not None else layer.moe_config
+        return view, ids, weights_topk, comm
+
+    def close(self):
+        for binding in self.bindings:
+            binding.source_provider = LocalExpertSourceProvider(binding.host_store, binding.layer_key)
+            binding.host_store.prepared.clear()
+        for shard in reversed(self.shards):
+            shard.close()
+        self.shards.clear()
+        self.staging = None
+        self.control.close()

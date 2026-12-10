@@ -210,15 +210,19 @@ def validate_expert_offload_config(
     if ascend_config.rl_config.enabled:
         raise ValueError("expert offload cannot rebuild prepared host bytes and graphs during RL weight reloading")
 
-    # The topology contract is ready before the distributed runtime. Keep this
-    # guard until canonical storage, READY, and EP dispatch are implemented;
-    # otherwise a valid multi-worker config would enter worker-local execution.
     if expert_offload_config.host_storage.mode == "global_sharded":
-        raise ValueError(
-            "global_sharded expert offload has a configuration/topology contract only; "
-            "distributed storage, transfer, and dispatch are not implemented yet. "
-            "Use host_storage.mode=local with TP=DP=1 and expert parallelism disabled"
-        )
+        topology = resolve_expert_offload_topology(expert_offload_config, parallel_config)
+        if topology.expert_parallel_size == 1:
+            raise ValueError(
+                "global_sharded eager offload requires TP>1 with DP=1 or TP=1 with DP>1; "
+                "use host_storage.mode=local for a single worker"
+            )
+        if not vllm_config.model_config.enforce_eager:
+            raise ValueError("global_sharded expert offload currently requires enforce_eager=True")
+        if speculative_config is not None or pool_enabled:
+            raise ValueError("global_sharded eager offload does not yet support speculative decoding or DSpark pools")
+        if getattr(parallel_config, "enable_fault_tolerance", False):
+            raise ValueError("global_sharded eager offload requires static workers without fault tolerance")
 
     if not pool_enabled:
         return

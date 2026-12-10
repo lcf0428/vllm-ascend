@@ -2,10 +2,10 @@
 
 ## Scope
 
-This change defines typed Host ownership, static-EP topology, and per-worker
-resident capacity. It does not enable multi-worker execution. The existing
-single-worker runtime remains available; distributed storage, READY, transfer,
-and dispatch must be implemented before removing the global-sharded startup guard.
+Typed Host ownership, static-EP topology and per-worker capacity are shared
+by the single-worker path and the [multi-worker eager runtime](expert_offload_eager.md).
+Runtime startup admits TP>1/DP1 and TP1/DP>1 in one container with eager execution.
+The actual EP group size and native expert layout determine ownership and capacity. Global graphs and speculative execution are not enabled.
 
 The new user-facing key is
 `expert_offload_config.host_storage.mode` (`local` by default).
@@ -26,7 +26,7 @@ from upstream parallel config rather than adding duplicate size or enable flags.
    `C=P*S`, `top_k <= C < E`, and a uniform owner shard contains `E/P`
    experts. `E` must be divisible by `P`.
 6. Pure topology/layer validation is not proof of runtime support. Actual startup
-   rejects `global_sharded`, including the EP=1 case.
+   requires TP>1/DP1 or TP1/DP>1 and eager execution for `global_sharded`.
 7. Existing local configurations and DSpark routing defaults retain their
    runtime behavior. Omitting topology from layer validation is permitted only
    for the existing local path.
@@ -61,11 +61,11 @@ shared services, or installed packages.
 | ---- | ---- | ---- |
 | Parsing | Omitted host storage; typed nested object; string bool/int coercion; serialization round trip | Local default and existing coercion are preserved; config is immutable |
 | Invalid input | Unknown mode/key; missing/zero slots; disabled offload with global ownership | Configuration error |
-| Accepted topology contract | TP1/DP1, TP1/DP2, TP1/DP4, TP2/DP1, TP4/DP1 with explicit EP and global ownership | EP size is TP times global DP |
+| Topology parsing | TP=1 or DP=1, with positive sizes, explicit EP and global ownership | EP size is TP times global DP; global runtime requires EP>1 |
 | Invalid topology | Combined TP>1/DP>1; PP/PCP/DCP>1; missing EP; local mode with TP/DP/EP; EPLB/elastic; invalid sizes | Clear validation error |
 | Capacity | EP4/S32/E256; S below per-row top-k but sufficient global capacity; C below top-k or equal to E | Correct global capacity without an extra EP division |
 | Ownership | E not divisible by EP; local owner count incorrectly set to resident slots | Validation error |
-| Runtime admission | Otherwise valid global topology through AscendConfig derivation | Startup rejects unimplemented distributed runtime |
+| Runtime admission | Global topology through AscendConfig validation | TP>1/DP1 and TP1/DP>1 eager are admitted; single-worker global storage is rejected |
 | Compatibility | Existing configuration, LRC, transfer, pool, graph-hook, and Ascend config tests | Existing behavior passes |
 
 Run format/lint checks and `git diff --check`. Validate the changed Markdown
@@ -75,11 +75,11 @@ toolchain is unavailable; report that limitation.
 ## Hardware validation after distributed runtime implementation
 
 CPU mocks establish configuration semantics, not NPU numerical correctness or
-collective behavior. Keep the startup guard until the later implementation is
-validated on reserved hardware:
+collective behavior. Complete the following acceptance on reserved hardware
+before claiming numerical support:
 
 - Single-card eager and FULL decode regression for W4A8MXFP/W8A8MXFP.
-- TP1/DP2/EP2 and TP2/DP1/EP2: real prefill/decode and comparison with
+- TP1/DP2, TP2/DP1, TP1/DP4 and TP4/DP1: real prefill/decode and comparison with
   the same quantized model without offload.
 - Consistent startup failure on all workers for invalid combinations.
 - Runtime group size/order and expert-internal full-weight layout validation.

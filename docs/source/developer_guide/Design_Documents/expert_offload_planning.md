@@ -3,8 +3,10 @@
 ## Status and scope
 
 Step 3 adds CPU planning and a binding adapter on top of the topology and
-canonical-storage contracts. It does not enable distributed inference.
-The `global_sharded` startup guard and EP>1 `prepare()` guard remain.
+canonical-storage contracts. The planner itself performs no distributed I/O.
+The [multi-worker eager coordinator](expert_offload_eager.md) now supplies shared
+bootstrap, routing exchange, transfer, READY and mapping publication. Global
+graph startup and unsupported topology combinations remain guarded.
 
 Implemented components:
 
@@ -148,9 +150,9 @@ collect complete real-route snapshots
     -> publish global residency and dispatch mapping
 ```
 
-The implementation in this step stops at proposal generation. Process-shared
-bootstrap/transport, cross-rank READY/commit, native dispatch map integration,
-MRV2 real-row capture and graph admission remain separate work. An old map after
+The planner stops at proposal generation. The eager coordinator implements
+process-shared bootstrap, READY/commit and dispatch mapping, using real-row
+metadata from MRV2 before TP padding. Global graph admission remains future work. An old map after
 a failed in-place copy does not imply old slot bytes survived; the coordinator
 still needs a fatal or recovery protocol.
 
@@ -162,7 +164,7 @@ Existing user-facing configuration is unchanged:
 | --- | --- |
 | `enabled` | Existing expert offload enablement |
 | `num_device_experts` | Positive per-layer, per-worker resident capacity `S` |
-| `host_storage.mode` | `local` or future distributed `global_sharded`; global startup still guarded |
+| `host_storage.mode` | `local`, or single-container `global_sharded` for TP>1/DP1 and TP1/DP>1 eager |
 | `parallel_config.expert_placement_strategy` | Existing upstream `linear` placement defines canonical checkpoint shards |
 
 LRC tuning stays in binding constructor options, not JSON config or environment
@@ -192,7 +194,7 @@ and documentation checks.
 
 Before enabling runtime, require real multi-process and NPU validation:
 
-1. Supply exact real token partitions for TP2/DP1 and TP1/DP2; compare global
+1. Supply exact real token partitions for TP-only and DP-only, including four workers; compare global
    histories and proposals on every rank, including idle and zero-miss ranks.
 2. Inject load and READY failures; prove no worker proceeds with a partial map.
 3. Compare native MXFP bytes and logits with offload disabled for repeated cache

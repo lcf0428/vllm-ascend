@@ -246,6 +246,7 @@ class LayerOffloadBinding:
             raise ValueError(
                 "expert offload has no slot transfer/dispatch support for sequence-parallel or biased experts"
             )
+        self.topology = topology or ExpertOffloadTopology(1, 1)
         self.layer_name = layer.layer_name
         self.num_experts = self.owner_layout.num_experts
         self.num_owned_experts = self.owner_layout.num_owned_experts
@@ -311,7 +312,9 @@ class LayerOffloadBinding:
 
     def prepare(self, layer, topk_ids, topk_weights=None):
         if self.owner_layout.ep_size > 1:
-            raise NotImplementedError("distributed expert dispatch and residency commit are not implemented yet")
+            if self.manager is None or self.manager.eager_coordinator is None:
+                raise NotImplementedError("distributed expert dispatch requires an initialized eager coordinator")
+            return self.manager.eager_coordinator.prepare(self, layer, topk_ids, topk_weights)
         # Loading attaches the manager and creates the map before any forward.
         manager = cast(ExpertOffloadManager, self.manager)
         mapping = cast(ExpertMapBuffer, self.mapping)
@@ -392,7 +395,7 @@ class LayerOffloadBinding:
 
         The caller supplies the last globally committed snapshot. Transport,
         all-rank READY, rollback/fatal handling, and publication belong to the
-        distributed coordinator; prepare() remains guarded until those exist.
+        distributed coordinator; prepare() requires that coordinator to be initialized.
         """
         if (
             previous.layer_key != self.layer_key
@@ -459,7 +462,12 @@ class LayerOffloadBinding:
         self.source_provider = provider
 
     def load_resident(self, slot_to_expert, expert_loads) -> None:
-        """Update slots and their map after every weight/scale copy completes."""
+        """Single-worker load and commit; distributed READY keeps these separate."""
+        self.materialize_resident(slot_to_expert, expert_loads)
+        self.commit_resident(slot_to_expert)
+
+    def materialize_resident(self, slot_to_expert, expert_loads) -> None:
+        """Validate and copy without publishing a local or global mapping."""
         slot_to_expert = tuple(slot_to_expert)
         if len(slot_to_expert) != self.num_slots or len(set(slot_to_expert)) != self.num_slots:
             raise ValueError("resident map must contain one distinct global expert per local slot")
@@ -485,8 +493,10 @@ class LayerOffloadBinding:
             self.device,
             source_provider=self.source_provider,
         )
-        self.slot_to_expert = slot_to_expert
-        cast(ExpertMapBuffer, self.mapping).update(slot_to_expert)
+
+    def commit_resident(self, slot_to_expert) -> None:
+        self.slot_to_expert = tuple(slot_to_expert)
+        cast(ExpertMapBuffer, self.mapping).update(self.slot_to_expert)
 
     @torch.inference_mode()
     def update_graph(self, num_topk_ids) -> None:
@@ -660,6 +670,7 @@ class FullExpertPool:
             resident_weights=binding.resident,
             resident_loads=resident_loads,
             stream=stream,
+            source_provider=getattr(binding, "source_provider", None),
         )
         self.owners[slot] = binding
         return len(host_loads)
@@ -679,6 +690,8 @@ class ExpertOffloadManager:
         self.observation_tokens: torch.Tensor | None = None
         self.graph_load_stream: torch.npu.Stream | None = None
         self.graph_streams = set()
+        self.eager_coordinator = None
+        self.eager_batch = None
 
     @property
     def has_prefill(self):
@@ -755,7 +768,27 @@ class ExpertOffloadManager:
         if self.dspark_expert_pool is not None:
             self.dspark_expert_pool.prepare_capture(input_batch)
 
+    def prepare_eager_batch(self, *, num_tokens: int, has_prefill: bool, is_dummy: bool) -> None:
+        from .eager_coordinator import EagerBatchState
+
+        self.eager_batch = EagerBatchState(num_tokens, has_prefill, is_dummy)
+
+    def initialize_distributed(self) -> None:
+        bindings = list(self.bindings.values())
+        if bindings and bindings[0].owner_layout.ep_size > 1:
+            from .eager_coordinator import EagerExpertCoordinator
+
+            self.eager_coordinator = EagerExpertCoordinator.bootstrap(bindings)
+
     def shutdown(self) -> None:
+        self.full_pool.drain()
+        if self.eager_coordinator is not None:
+            for binding in self.bindings.values():
+                if binding.device.type == "npu":
+                    torch.npu.synchronize(binding.device)
+                    break
+            self.eager_coordinator.close()
+            self.eager_coordinator = None
         self.unsubscribe_graph_streams()
         self.dspark_expert_pool = None
 
@@ -884,14 +917,17 @@ class ExpertOffloadManager:
 
     def get_comm(self, binding, moe_config, num_physical_experts):
         # Lazy import avoids an initialization cycle with quantization and routed experts.
-        from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl
+        from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, AlltoAllCommImpl
 
         comm_key = (binding.layer_name, num_physical_experts)
         if comm_key not in self.comm_methods:
             execution_moe_config = replace(
-                moe_config, num_experts=num_physical_experts, num_local_experts=num_physical_experts
+                moe_config,
+                num_experts=num_physical_experts,
+                num_local_experts=num_physical_experts // binding.owner_layout.ep_size,
             )
-            self.comm_methods[comm_key] = AllGatherCommImpl(execution_moe_config)
+            comm_class = AlltoAllCommImpl if binding.owner_layout.ep_size > 1 else AllGatherCommImpl
+            self.comm_methods[comm_key] = comm_class(execution_moe_config)
         return self.comm_methods[comm_key]
 
 
@@ -900,6 +936,7 @@ def initialize_expert_offload(runner: NPUModelRunner) -> None:
     expert_offload_manager = ExpertOffloadManager()
     memory_allocated_before = torch.npu.memory_allocated(runner.device)
     expert_offload_manager.initialize(runner.model)
+    expert_offload_manager.initialize_distributed()
     expert_offload_manager.initialize_dspark_expert_pool(runner)
     runner.model._expert_offload_manager = expert_offload_manager
     # The shared pool is allocated after the parent's loading profiler.

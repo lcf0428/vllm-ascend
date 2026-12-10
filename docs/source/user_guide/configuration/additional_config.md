@@ -87,18 +87,18 @@ Expert offload keeps part of the MoE expert weights in CPU memory and loads
 selected experts onto the device. It requires ModelRunner V2, compatible A5
 W4A8MXFP or W8A8MXFP expert layers, and Ascend 950 hardware.
 
-The runnable path remains single-worker. Static-EP owner shards, native source
-providers, process-local publication validation and the deterministic global planner
-with ordered LRC observation are implemented, but distributed bootstrap, transport,
-READY agreement and dispatch are not implemented yet. Selecting `host_storage.mode="global_sharded"`
-raises a startup error rather than entering the single-worker runtime.
+The single-worker path remains available. The distributed eager runtime connects
+static owner shards, shared native byte sources, ordered LRC observation and the
+deterministic planner with AllToAll dispatch and all-rank READY/commit. It admits
+TP>1/DP1 and TP1/DP>1 in one container; full-model NPU accuracy acceptance is still
+required. Other distributed runtime combinations remain guarded.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
 | `num_device_experts` | int or null | `null` | Required when enabled; a positive number of resident slots **per layer per EP worker**. It is never a global capacity. In the runnable single-worker path, `top_k <= num_device_experts < num_experts`. |
 | `host_storage` | object | `{"mode":"local"}` | Typed canonical Host ownership configuration. Unknown nested keys are rejected. |
-| `host_storage.mode` | `"local"` or `"global_sharded"` | `"local"` | `local` keeps existing single-worker ownership. `global_sharded` defines one fixed canonical owner shard per EP worker, requires enabled offload, explicit EP and uniform linear placement; currently rejected at runtime startup. |
+| `host_storage.mode` | `"local"` or `"global_sharded"` | `"local"` | `local` keeps existing single-worker ownership. `global_sharded` defines one fixed canonical owner shard per EP worker, requires enabled offload, explicit EP and uniform linear placement; supports TP>1/DP1 or TP1/DP>1 eager in one container. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
@@ -115,13 +115,14 @@ TP, global DP, and EP come from upstream parallel configuration, not duplicate
 offload keys. All modes require PP=PCP=DCP=1 and reject EPLB, elastic EP, and DBO.
 The topology resolver does not initialize process groups or validate actual
 weight layouts; group membership and full-expert native layouts must be checked
-when distributed execution is implemented.
+by the distributed runtime before inference.
 
 | Host mode | Topology contract | Runtime availability |
 | ---- | ---- | ---- |
 | `local` | TP=DP=1, EP disabled | Existing single-worker runtime |
-| `global_sharded` | TP=1, DP>=1, EP enabled | Configuration contract only; startup rejects it |
-| `global_sharded` | TP>=1, DP=1, EP enabled | Configuration contract only; startup rejects it |
+| `global_sharded` | TP=1, DP>1, EP enabled | Single-container eager runtime; checkpoint-specific hardware acceptance required |
+| `global_sharded` | TP>1, DP=1, EP enabled | Single-container eager runtime; checkpoint-specific hardware acceptance required |
+| `global_sharded` | TP=DP=1, EP enabled | Rejected; use `local` with EP disabled for single-worker offload |
 | Either | TP>1 and DP>1 together, or PP/PCP/DCP>1 | Rejected |
 
 Let `E` be global logical experts, `P=TP*DP` the static EP worker count,
@@ -151,8 +152,11 @@ The distributed topology contract can be inspected in unit tests using:
 }
 ```
 
-This example is not yet a runnable multi-card configuration. There is no separate
-`enable_multi_card`, EP-size override, or global-capacity switch.
+For TP>1/DP1 or TP1/DP>1 in one container, combine this object with
+`--enforce-eager --enable-expert-parallel` and `"enable_fused_mc2": 0` in the
+same additional-config object. Global graph execution and speculative decoding
+remain rejected. See the [eager runtime and accuracy driver](../../developer_guide/Design_Documents/expert_offload_eager.md).
+There is no separate `enable_multi_card`, EP-size override, or global-capacity switch.
 Transport/backing/graph backend keys from the source branch remain unsupported
 and are rejected rather than silently ignored. Graph execution still uses the
 existing upstream compilation configuration; no duplicate graph switch is added.
