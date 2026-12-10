@@ -11,6 +11,8 @@ from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import (
     ACL_MEMCPY_HOST_TO_DEVICE,
     TorchExpertTransfer,
 )
+from vllm_ascend.distributed.expert_transfer.global_store.owner import ExpertOwnerLayout
+from vllm_ascend.distributed.expert_transfer.global_store.types import NativeExpertLayout
 
 
 @pytest.mark.parametrize("kind", ["mxfp4", "mxfp8"])
@@ -191,11 +193,17 @@ def test_failed_prefill_transfer_invalidates_previous_owner(
 def test_prefill_coalesces_only_contiguous_slots_within_each_source_chunk(native_runtime):
     physical = torch.arange(7 * 2 * 6, dtype=torch.float32).reshape(7, 2, 6)
     chunks = [part.contiguous().view(torch.uint8).reshape(len(part), -1).clone() for part in physical.split(3)]
-    prepared = PreparedExpertTensor(data=chunks[0], extra_data=tuple(chunks[1:]), expert_bytes=48)
+    prepared = PreparedExpertTensor(
+        data=chunks[0],
+        extra_data=tuple(chunks[1:]),
+        expert_bytes=48,
+        layout=NativeExpertLayout((2, 3), (6, 1), "torch.float32", 29, 48),
+    )
     resident_storage = physical[[2, 4, 5]].clone()
     destination_storage = torch.zeros_like(physical)
-    store = SimpleNamespace(prepared={"weight": prepared})
+    store = SimpleNamespace(prepared={"weight": prepared}, owner_layout=ExpertOwnerLayout(7))
 
+    store.source = lambda expert_id, name: prepared.source_span(store.owner_layout.local_row(expert_id))
     native_runtime.calls.clear()
     TorchExpertTransfer.copy_experts(
         None,

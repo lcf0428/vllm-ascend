@@ -568,11 +568,25 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
 
 
 @config(config=ConfigDict(frozen=True))
+class ExpertOffloadHostStorageConfig:
+    """Canonical Host ownership, independent of device cache placement.
+
+    global_sharded defines the configuration contract for static EP.
+    Its runtime remains unavailable until distributed transfer and dispatch
+    are implemented.
+    """
+
+    mode: Literal["local", "global_sharded"] = "local"
+
+
+@config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
-    """Single-worker expert offload with optional lossy DSpark routing."""
+    """Expert offload with per-worker capacity and optional lossy routing."""
 
     enabled: bool = False
+    # Per-layer resident slots on each EP worker, never a global budget.
     num_device_experts: int | None = Field(default=None, gt=0)
+    host_storage: ExpertOffloadHostStorageConfig = dataclasses.field(default_factory=ExpertOffloadHostStorageConfig)
     # Both parameters must be set to opt in; None preserves native routing.
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
@@ -582,6 +596,8 @@ class ExpertOffloadConfig:
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+        if self.host_storage.mode == "global_sharded" and not self.enabled:
+            raise ValueError("expert_offload_config.host_storage.mode=global_sharded requires enabled expert offload")
         return self
 
 

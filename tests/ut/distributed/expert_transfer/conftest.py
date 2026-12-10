@@ -13,11 +13,13 @@ import pytest
 import torch
 
 from vllm_ascend.ascend_config import ExpertOffloadConfig
+from vllm_ascend.distributed.expert_transfer.expert_offload_config import ExpertOffloadTopology
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     ExpertOffloadManager,
     LayerOffloadBinding,
     MXFPExpertAdapter,
 )
+from vllm_ascend.distributed.expert_transfer.global_store.types import ExpertLayerKey
 from vllm_ascend.quantization.nz import fp4_packed_nz, fp4_semantic_nz, mxfp8_nz
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -63,6 +65,10 @@ def expert_factory(load_hook_class, monkeypatch):
         experts=6,
         top_k=2,
         slots=2,
+        ep_size=1,
+        ep_rank=0,
+        use_dp=False,
+        model_id="test-model",
         layer_name="model.layers.0.mlp.experts",
         **cache_options,
     ):
@@ -102,24 +108,41 @@ def expert_factory(load_hook_class, monkeypatch):
         scheme.quant_type = QuantType.W8A8MXFP if is_fp8 else QuantType.W4A8MXFP
         scheme.use_expert_weight_list = False
         layer = torch.nn.Module()
-        layer.layer_name, layer.local_num_experts, layer.top_k, layer.activation = layer_name, experts, top_k, "silu"
+        local_experts = experts // ep_size
+        layer.layer_name, layer.local_num_experts = layer_name, local_experts
+        layer.top_k, layer.activation = top_k, "silu"
+        layer.global_num_experts = experts
+        layer.expert_map_manager = SimpleNamespace(
+            ep_size=ep_size, ep_rank=ep_rank, global_num_experts=experts, local_num_experts=local_experts,
+            placement_strategy="linear", tp_size=1, num_fused_shared_experts=0,
+        )
         layer.moe_config = SimpleNamespace(device="cpu", is_sequence_parallel=False, has_bias=False)
         for name in MXFPExpertAdapter.tensor_names:
             output = 128 if name.startswith("w13") else 64
             width = 2 if name.endswith("_scale") else (64 if is_fp8 else 32)
             dtype = torch.float8_e4m3fn if is_fp8 and name.endswith("_weight") else torch.uint8
-            param = torch.nn.Parameter(torch.empty(experts, output, width, dtype=dtype), requires_grad=False)
+            param = torch.nn.Parameter(torch.empty(local_experts, output, width, dtype=dtype), requires_grad=False)
             layer.register_parameter(name, param)
         layer._expert_offload_binding = LayerOffloadBinding(
             layer,
             scheme,
-            ExpertOffloadConfig(enabled=True, num_device_experts=slots),
+            ExpertOffloadConfig(
+                enabled=True,
+                num_device_experts=slots,
+                host_storage={"mode": "global_sharded" if ep_size > 1 else "local"},
+            ),
+            topology=(
+                ExpertOffloadTopology(1, ep_size) if use_dp else ExpertOffloadTopology(ep_size, 1)
+            ) if ep_size > 1 else None,
+            ep_rank=ep_rank,
+            layer_key=ExpertLayerKey(model_id, "backbone", layer_name) if ep_size > 1 else None,
             **cache_options,
         )
         for name, param in layer.named_parameters():
-            for expert_id in range(experts):
+            for local_row in range(local_experts):
+                expert_id = ep_rank * local_experts + local_row
                 value = 120 + expert_id if name.endswith("_scale") else expert_id + 1
-                param.data[expert_id].fill_(value)
+                param.data[local_row].fill_(value)
         return layer, scheme
 
     return make

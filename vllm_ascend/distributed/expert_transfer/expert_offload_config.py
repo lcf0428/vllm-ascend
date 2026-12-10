@@ -1,24 +1,121 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ParallelConfig, VllmConfig
 
     from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
 
 
-def validate_expert_offload_layer(expert_offload_config: ExpertOffloadConfig, num_experts: int, top_k: int) -> None:
+@dataclass(frozen=True)
+class ExpertOffloadTopology:
+    """Resolved worker topology; physical TP does not shard expert weights."""
+
+    tensor_parallel_size: int
+    data_parallel_size: int
+
+    @property
+    def expert_parallel_size(self) -> int:
+        return self.tensor_parallel_size * self.data_parallel_size
+
+    def global_num_device_experts(self, num_device_experts: int) -> int:
+        """Convert per-worker slots into a global resident capacity."""
+        return self.expert_parallel_size * num_device_experts
+
+
+def resolve_expert_offload_topology(
+    expert_offload_config: ExpertOffloadConfig, parallel_config: ParallelConfig
+) -> ExpertOffloadTopology:
+    """Validate topology semantics without initializing distributed groups.
+
+    Static EP spans physical TP x global DP. Runtime support is checked
+    separately: accepting a topology here does not enable distributed offload.
+    """
+    for name in (
+        "tensor_parallel_size",
+        "data_parallel_size",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+        "decode_context_parallel_size",
+    ):
+        value = getattr(parallel_config, name)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"expert offload requires a positive integer {name}; got {value!r}")
+    for name in ("pipeline_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size"):
+        if getattr(parallel_config, name) != 1:
+            raise ValueError(f"expert offload requires {name}=1")
+
+    tp_size = parallel_config.tensor_parallel_size
+    dp_size = parallel_config.data_parallel_size
+    if tp_size > 1 and dp_size > 1:
+        raise ValueError("expert offload does not support TP>1 together with DP>1; use TP=1 or DP=1")
+    for name in ("enable_eplb", "enable_elastic_ep"):
+        if getattr(parallel_config, name, False):
+            raise ValueError(f"expert offload requires static EP without {name}; disable {name}")
+
+    enable_ep = getattr(parallel_config, "enable_expert_parallel", False)
+    if expert_offload_config.host_storage.mode == "global_sharded":
+        if not enable_ep:
+            raise ValueError("global_sharded expert offload requires enable_expert_parallel=True")
+        if getattr(parallel_config, "expert_placement_strategy", "linear") != "linear":
+            raise ValueError("global_sharded canonical Host ownership requires expert_placement_strategy=linear")
+    elif tp_size != 1 or dp_size != 1 or enable_ep:
+        raise ValueError(
+            "local expert offload requires TP=DP=1 and enable_expert_parallel=False; "
+            "distributed ownership requires host_storage.mode=global_sharded"
+        )
+    return ExpertOffloadTopology(tp_size, dp_size)
+
+
+def validate_expert_offload_layer(
+    expert_offload_config: ExpertOffloadConfig,
+    num_experts: int,
+    top_k: int,
+    *,
+    topology: ExpertOffloadTopology | None = None,
+    num_local_experts: int | None = None,
+) -> None:
+    """Validate global logical experts, fixed owner shards, and resident slots.
+
+    num_experts is global. num_local_experts, when supplied, describes
+    canonical ownership, not cache residency. Omitting topology preserves
+    the existing single-worker contract.
+    """
     if not expert_offload_config.enabled:
         return
-    num_device_experts = expert_offload_config.num_device_experts
-    if num_device_experts is None or not top_k <= num_device_experts < num_experts:
+    if expert_offload_config.host_storage.mode == "global_sharded" and topology is None:
+        raise ValueError("global_sharded layer validation requires a resolved expert offload topology")
+    ep_size = topology.expert_parallel_size if topology is not None else 1
+    if num_experts <= 0 or not 1 <= top_k <= num_experts:
+        raise ValueError(f"expert offload requires 1 <= top_k <= num_experts; got {top_k=}, {num_experts=}")
+    if num_experts % ep_size:
         raise ValueError(
-            "expert offload requires top_k <= num_device_experts < num_experts; "
-            f"got top_k={top_k}, slots={num_device_experts}, experts={num_experts}"
+            "expert offload requires uniform owner shards: num_experts must be divisible by expert_parallel_size; "
+            f"got experts={num_experts}, EP={ep_size}"
+        )
+    owner_experts = num_experts // ep_size
+    if num_local_experts is not None and num_local_experts != owner_experts:
+        raise ValueError(
+            "expert offload num_local_experts must describe the canonical owner shard, not resident slots; "
+            f"expected {owner_experts}, got {num_local_experts}"
+        )
+    num_device_experts = expert_offload_config.num_device_experts
+    if num_device_experts is None:
+        raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+    global_slots = (
+        topology.global_num_device_experts(num_device_experts) if topology is not None else num_device_experts
+    )
+    if not top_k <= global_slots < num_experts:
+        raise ValueError(
+            "expert offload requires top_k <= global resident slots < num_experts; "
+            "num_device_experts is per EP worker, and global resident slots = num_device_experts * EP; "
+            f"got top_k={top_k}, slots_per_worker={num_device_experts}, EP={ep_size}, "
+            f"global_slots={global_slots}, experts={num_experts}"
         )
 
 
@@ -55,18 +152,8 @@ def validate_expert_offload_config(
             "expert offload has no sleep/wake protocol for resident slots and graph buffers; disable sleep mode"
         )
     parallel_config = vllm_config.parallel_config
-    for name in (
-        "tensor_parallel_size",
-        "data_parallel_size",
-        "pipeline_parallel_size",
-        "prefill_context_parallel_size",
-        "decode_context_parallel_size",
-    ):
-        if getattr(parallel_config, name) != 1:
-            raise ValueError(f"expert offload uses worker-local expert ownership and requires {name}=1")
+    resolve_expert_offload_topology(expert_offload_config, parallel_config)
     conflicts = {
-        "enable_expert_parallel": "expert slots do not implement distributed expert ownership",
-        "enable_eplb": "external expert remapping is not coordinated with the residency map",
         "enable_dbo": "overlapping forwards cannot share the serialized expert pool",
     }
     for name, reason in conflicts.items():
@@ -122,6 +209,16 @@ def validate_expert_offload_config(
             raise ValueError(f"expert offload has no slot/pool integration for {name}; disable {name}")
     if ascend_config.rl_config.enabled:
         raise ValueError("expert offload cannot rebuild prepared host bytes and graphs during RL weight reloading")
+
+    # The topology contract is ready before the distributed runtime. Keep this
+    # guard until canonical storage, READY, and EP dispatch are implemented;
+    # otherwise a valid multi-worker config would enter worker-local execution.
+    if expert_offload_config.host_storage.mode == "global_sharded":
+        raise ValueError(
+            "global_sharded expert offload has a configuration/topology contract only; "
+            "distributed storage, transfer, and dispatch are not implemented yet. "
+            "Use host_storage.mode=local with TP=DP=1 and expert parallelism disabled"
+        )
 
     if not pool_enabled:
         return

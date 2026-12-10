@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+from dataclasses import FrozenInstanceError, asdict
 from types import SimpleNamespace
 
 import pytest
 from pydantic import TypeAdapter
 
-from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
+from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig, ExpertOffloadHostStorageConfig
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
+    resolve_expert_offload_topology,
     validate_expert_offload_config,
     validate_expert_offload_layer,
 )
@@ -32,6 +34,9 @@ def make_configs():
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             data_parallel_size=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            enable_elastic_ep=False,
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
@@ -207,3 +212,222 @@ def test_pool_validation_runs_during_config_derivation():
 def test_cache_tuning_is_not_public_config(field, value):
     with pytest.raises(ValueError, match=field):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
+
+
+def make_global_config(slots=32):
+    return ExpertOffloadConfig(enabled=True, num_device_experts=slots, host_storage={"mode": "global_sharded"})
+
+
+def test_host_storage_defaults_preserve_local_offload():
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=4)
+    assert config.host_storage.mode == "local"
+    assert asdict(config)["num_device_experts"] == 4
+    topology = resolve_expert_offload_topology(config, make_configs()[0].parallel_config)
+    assert topology.expert_parallel_size == 1
+    assert topology.global_num_device_experts(config.num_device_experts) == 4
+    validate_expert_offload_layer(config, 8, 2, topology=topology, num_local_experts=8)
+
+
+def test_nested_host_storage_is_typed_frozen_and_round_trips():
+    ascend_config = AscendConfig(
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+        expert_offload_config={
+            "enabled": "true",
+            "num_device_experts": "32",
+            "host_storage": {"mode": "global_sharded"},
+        }
+    )
+    config = ascend_config.expert_offload_config
+    assert isinstance(config.host_storage, ExpertOffloadHostStorageConfig)
+    assert config.enabled is True and config.num_device_experts == 32
+    assert TypeAdapter(ExpertOffloadConfig).validate_python(asdict(config)) == config
+    with pytest.raises(FrozenInstanceError):
+        config.host_storage.mode = "local"
+    with pytest.raises(FrozenInstanceError):
+        config.num_device_experts = 64
+
+
+@pytest.mark.parametrize("mode", ["legacy", "GLOBAL_SHARDED", "", None, True])
+def test_host_storage_rejects_unknown_modes(mode):
+    with pytest.raises(ValueError, match="mode"):
+        TypeAdapter(ExpertOffloadConfig).validate_python(
+            {"enabled": True, "num_device_experts": 4, "host_storage": {"mode": mode}}
+        )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"enable_multi_card": True},
+        {"shard_per_rank": True},
+        {"transport": {"inter_node": "tcp"}},
+        {"graph": {"mc2_decode": True}},
+        {"host_storage": {"mode": "global_sharded", "backing": "memfd_pinned"}},
+    ],
+)
+def test_legacy_and_unimplemented_backend_switches_are_not_silently_ignored(options):
+    with pytest.raises(ValueError):
+        TypeAdapter(ExpertOffloadConfig).validate_python({"enabled": True, "num_device_experts": 4, **options})
+
+
+@pytest.mark.parametrize("options", [{}, {"enabled": False}, {"enabled": "false"}])
+def test_global_storage_requires_enabled_offload(options):
+    with pytest.raises(ValueError, match="requires enabled expert offload"):
+        TypeAdapter(ExpertOffloadConfig).validate_python(
+            {"num_device_experts": 4, "host_storage": {"mode": "global_sharded"}, **options}
+        )
+
+
+@pytest.mark.parametrize("options", [{}, {"num_device_experts": None}, {"num_device_experts": 0}])
+def test_enabled_offload_requires_positive_per_worker_capacity(options):
+    with pytest.raises(ValueError, match="num_device_experts"):
+        TypeAdapter(ExpertOffloadConfig).validate_python({"enabled": True, **options})
+
+
+@pytest.mark.parametrize("tp,dp", [(1, 1), (1, 2), (1, 4), (2, 1), (4, 1)])
+def test_static_ep_topology_uses_physical_tp_and_global_dp(tp, dp):
+    vc, _ = make_configs()
+    parallel = vc.parallel_config
+    parallel.tensor_parallel_size, parallel.data_parallel_size = tp, dp
+    parallel.enable_expert_parallel = True
+    # The EP domain spans global DP, not a node's local DP or TP-only world size.
+    parallel.data_parallel_size_local = 1
+    parallel.world_size = tp
+    topology = resolve_expert_offload_topology(make_global_config(), parallel)
+    assert topology.tensor_parallel_size == tp and topology.data_parallel_size == dp
+    assert topology.expert_parallel_size == tp * dp
+    assert topology.global_num_device_experts(32) == 32 * tp * dp
+    with pytest.raises(FrozenInstanceError):
+        topology.expert_parallel_size = 1
+
+
+@pytest.mark.parametrize("tp,dp,ep", [(2, 1, False), (2, 1, True), (1, 2, False), (1, 2, True), (1, 1, True)])
+def test_local_storage_rejects_distributed_ownership(tp, dp, ep):
+    vc, ac = make_configs()
+    vc.parallel_config.tensor_parallel_size = tp
+    vc.parallel_config.data_parallel_size = dp
+    vc.parallel_config.enable_expert_parallel = ep
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=4)
+    with pytest.raises(ValueError, match="local expert offload requires"):
+        validate_expert_offload_config(config, vc, ac)
+
+
+@pytest.mark.parametrize("tp,dp", [(1, 1), (1, 2), (2, 1)])
+def test_global_storage_requires_explicit_ep(tp, dp):
+    vc, _ = make_configs()
+    vc.parallel_config.tensor_parallel_size, vc.parallel_config.data_parallel_size = tp, dp
+    with pytest.raises(ValueError, match="requires enable_expert_parallel=True"):
+        resolve_expert_offload_topology(make_global_config(), vc.parallel_config)
+
+
+@pytest.mark.parametrize("tp,dp", [(2, 2), (2, 4), (4, 2)])
+def test_combined_tp_dp_is_outside_the_topology_contract(tp, dp):
+    vc, _ = make_configs()
+    vc.parallel_config.tensor_parallel_size, vc.parallel_config.data_parallel_size = tp, dp
+    vc.parallel_config.enable_expert_parallel = True
+    with pytest.raises(ValueError, match="TP>1 together with DP>1"):
+        resolve_expert_offload_topology(make_global_config(), vc.parallel_config)
+
+
+@pytest.mark.parametrize(
+    "field", ["pipeline_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size"]
+)
+def test_topology_requires_unpartitioned_pipeline_and_context(field):
+    vc, _ = make_configs()
+    setattr(vc.parallel_config, field, 2)
+    with pytest.raises(ValueError, match=field + "=1"):
+        resolve_expert_offload_topology(ExpertOffloadConfig(enabled=True, num_device_experts=4), vc.parallel_config)
+
+
+@pytest.mark.parametrize("field", ["tensor_parallel_size", "data_parallel_size"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+def test_topology_rejects_invalid_parallel_sizes(field, value):
+    vc, _ = make_configs()
+    setattr(vc.parallel_config, field, value)
+    with pytest.raises(ValueError, match="positive integer " + field):
+        resolve_expert_offload_topology(ExpertOffloadConfig(enabled=True, num_device_experts=4), vc.parallel_config)
+
+
+@pytest.mark.parametrize("field", ["enable_eplb", "enable_elastic_ep"])
+def test_topology_requires_static_ep(field):
+    vc, _ = make_configs()
+    vc.parallel_config.enable_expert_parallel = True
+    setattr(vc.parallel_config, field, True)
+    with pytest.raises(ValueError, match=field):
+        resolve_expert_offload_topology(make_global_config(), vc.parallel_config)
+
+
+@pytest.mark.parametrize("tp,dp", [(1, 1), (1, 2), (2, 1), (1, 4), (4, 1)])
+def test_global_topology_never_enters_single_worker_runtime(tp, dp):
+    vc, ac = make_configs()
+    vc.parallel_config.tensor_parallel_size, vc.parallel_config.data_parallel_size = tp, dp
+    vc.parallel_config.enable_expert_parallel = True
+    config = make_global_config()
+    # Pure topology validation succeeds, but the actual startup path must fail.
+    resolve_expert_offload_topology(config, vc.parallel_config)
+    ac.expert_offload_config = config
+    with pytest.raises(ValueError, match="distributed storage, transfer, and dispatch are not implemented yet"):
+        AscendConfig.derive_and_validate(ac, vc)
+
+
+@pytest.mark.parametrize(
+    "slots,top_k,experts,valid",
+    [(32, 6, 256, True), (2, 6, 256, True), (1, 4, 256, True), (1, 6, 256, False), (64, 6, 256, False)],
+)
+@pytest.mark.parametrize("tp,dp", [(1, 4), (4, 1)])
+def test_global_capacity_is_per_worker_without_double_dividing(slots, top_k, experts, valid, tp, dp):
+    vc, _ = make_configs()
+    vc.parallel_config.tensor_parallel_size, vc.parallel_config.data_parallel_size = tp, dp
+    vc.parallel_config.enable_expert_parallel = True
+    config = make_global_config(slots)
+    topology = resolve_expert_offload_topology(config, vc.parallel_config)
+    assert topology.global_num_device_experts(slots) == 4 * slots
+    if valid:
+        validate_expert_offload_layer(config, experts, top_k, topology=topology, num_local_experts=experts // 4)
+    else:
+        with pytest.raises(ValueError, match="global resident slots"):
+            validate_expert_offload_layer(config, experts, top_k, topology=topology, num_local_experts=experts // 4)
+
+
+def test_global_layer_requires_explicit_topology():
+    with pytest.raises(ValueError, match="requires a resolved"):
+        validate_expert_offload_layer(make_global_config(), 256, 6)
+
+
+def test_owner_shard_count_is_independent_of_resident_slots():
+    vc, _ = make_configs()
+    vc.parallel_config.data_parallel_size = 4
+    vc.parallel_config.enable_expert_parallel = True
+    config = make_global_config(32)
+    topology = resolve_expert_offload_topology(config, vc.parallel_config)
+    with pytest.raises(ValueError, match="canonical owner shard"):
+        validate_expert_offload_layer(config, 256, 6, topology=topology, num_local_experts=32)
+    with pytest.raises(ValueError, match="uniform owner shards"):
+        validate_expert_offload_layer(config, 255, 6, topology=topology)
+
+
+@pytest.mark.parametrize("slots,top_k,experts", [(1, 2, 8), (8, 2, 8), (9, 2, 8)])
+def test_existing_single_worker_capacity_boundaries(slots, top_k, experts):
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=slots)
+    with pytest.raises(ValueError, match="global resident slots"):
+        validate_expert_offload_layer(config, experts, top_k)
+
+
+@pytest.mark.parametrize("top_k,experts", [(0, 8), (-1, 8), (9, 8), (1, 0)])
+def test_invalid_logical_expert_dimensions(top_k, experts):
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=2)
+    with pytest.raises(ValueError, match="1 <= top_k <= num_experts"):
+        validate_expert_offload_layer(config, experts, top_k)
+
+
+@pytest.mark.parametrize("placement", ["round_robin", "unknown"])
+def test_global_canonical_owner_requires_linear_placement(placement):
+    config = ExpertOffloadConfig(
+        enabled=True, num_device_experts=2, host_storage={"mode": "global_sharded"}
+    )
+    vc, _ = make_configs()
+    vc.parallel_config.tensor_parallel_size = 2
+    vc.parallel_config.enable_expert_parallel = True
+    vc.parallel_config.expert_placement_strategy = placement
+    with pytest.raises(ValueError, match="expert_placement_strategy=linear"):
+        resolve_expert_offload_topology(config, vc.parallel_config)

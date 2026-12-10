@@ -3,12 +3,18 @@ from __future__ import annotations
 
 import torch
 
+from .global_store.provider import ExpertSourceProvider, LocalExpertSourceProvider
+
 ACL_MEMCPY_HOST_TO_DEVICE = 1
 ACL_MEMCPY_DEVICE_TO_DEVICE = 3
 
 
 class TorchExpertTransfer:
-    """Batch native expert copies on the caller's stream, fencing before publication."""
+    """Copy native sources to independent resident slots, fencing publication.
+
+    Callers retain providers and allocations until an asynchronous stream drains.
+    Bindings and owner pools own those references throughout their transfers.
+    """
 
     @staticmethod
     def copy_experts(
@@ -18,6 +24,7 @@ class TorchExpertTransfer:
         expert_loads,
         device,
         *,
+        source_provider: ExpertSourceProvider | None = None,
         resident_weights=None,
         resident_loads=(),
         stream=None,
@@ -26,13 +33,14 @@ class TorchExpertTransfer:
             return
         if resident_loads and resident_weights is None:
             raise ValueError("resident weights are required for device-to-device expert copies")
+        provider = source_provider or LocalExpertSourceProvider(host_store)
         is_npu = torch.device(device).type == "npu"
         if is_npu:
             # Keep ACL optional for disabled offload and CPU-only tests.
             import acl  # type: ignore[import-not-found]
 
             copy_parameters = TorchExpertTransfer._copy_parameters(
-                host_store, destination_weights, expert_loads, resident_weights, resident_loads
+                provider, destination_weights, expert_loads, resident_weights, resident_loads, require_pinned=True
             )
             synchronize = stream is None
             stream = stream if stream is not None else torch.npu.current_stream(device)
@@ -52,7 +60,16 @@ class TorchExpertTransfer:
                 stream.synchronize()
             return
 
-        # CPU contract tests use the exact scheme without NPU native storage.
+        if provider.is_prepared:
+            # CPU contract tests also preserve physical padding and packed scales.
+            TorchExpertTransfer._copy_parameters(
+                provider, destination_weights, expert_loads, resident_weights, resident_loads
+            )
+            TorchExpertTransfer._copy_cpu_native(
+                provider, destination_weights, expert_loads, resident_weights, resident_loads
+            )
+            return
+        # Before native preparation, reuse the exact scheme on owner-local raw rows.
         for expert_id, slot in expert_loads:
             expert_weights = adapter.load_experts(host_store, (expert_id,), device)
             for name, tensor in expert_weights.items():
@@ -63,26 +80,53 @@ class TorchExpertTransfer:
                     destination_weights[name][destination_slot].copy_(tensor[source_slot])
 
     @staticmethod
-    def _copy_parameters(host_store, destination_weights, expert_loads, resident_weights, resident_loads):
+    def _slot_pointer(tensor, slot, expert_bytes):
+        if type(slot) is not int or not 0 <= slot < tensor.shape[0]:
+            raise ValueError("expert copy slot is outside the tensor's physical expert rows")
+        if tensor.storage_offset() != 0:
+            raise ValueError("expert copies require zero-offset destination and resident native tensors")
+        if tensor.shape[0] * expert_bytes > tensor.untyped_storage().nbytes():
+            raise ValueError("expert copy exceeds the tensor's native physical storage")
+        return tensor.untyped_storage().data_ptr() + slot * expert_bytes
+
+    @staticmethod
+    def _copy_parameters(
+        provider, destination_weights, expert_loads, resident_weights, resident_loads, *, require_pinned=False
+    ):
+        if not provider.is_prepared or set(provider.tensor_names) != set(destination_weights):
+            raise ValueError("expert copy requires a complete prepared native tensor bundle")
+        destination_slots = [slot for _, slot in (*expert_loads, *resident_loads)]
+        if len(set(destination_slots)) != len(destination_slots):
+            raise ValueError("expert copy plan writes the same destination slot more than once")
+        if resident_loads and set(resident_weights) != set(destination_weights):
+            raise ValueError("resident and destination native tensor bundles differ")
+
         parameters: list[tuple[int, int, int, int]] = []
-        for name, prepared in host_store.prepared.items():
-            destination = destination_weights[name].untyped_storage().data_ptr()
-            expert_bytes = prepared.expert_bytes
+        for name, tensor in destination_weights.items():
+            expert_bytes = provider.field_layout(name).expert_bytes
             copies = []
             for expert_id, slot in expert_loads:
-                chunk, row = prepared.source_chunk(expert_id)
-                copies.append((slot, chunk.data_ptr() + row * expert_bytes, ACL_MEMCPY_HOST_TO_DEVICE, chunk))
+                span = provider.source(expert_id, name)
+                if span.nbytes != expert_bytes:
+                    raise ValueError("canonical expert source byte count differs from its field layout")
+                if require_pinned and not span.allocation.is_pinned():
+                    raise ValueError("asynchronous expert H2D requires pinned canonical or staged Host bytes")
+                copies.append((slot, span.data_ptr, ACL_MEMCPY_HOST_TO_DEVICE, span.allocation))
             if resident_loads:
                 resident = resident_weights[name]
-                source = resident.untyped_storage().data_ptr()
                 copies.extend(
-                    (dst, source + src * expert_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, resident)
+                    (
+                        dst,
+                        TorchExpertTransfer._slot_pointer(resident, src, expert_bytes),
+                        ACL_MEMCPY_DEVICE_TO_DEVICE,
+                        resident,
+                    )
                     for src, dst in resident_loads
                 )
             previous_source = None
             for slot, source, direction, allocation in copies:
-                destination_ptr = destination + slot * expert_bytes
-                # Merge only adjacent slots within one source allocation and tensor.
+                destination_ptr = TorchExpertTransfer._slot_pointer(tensor, slot, expert_bytes)
+                # Merge only adjacent rows within one source allocation and field.
                 if (
                     allocation is previous_source
                     and parameters[-1][0] + parameters[-1][2] == destination_ptr
@@ -95,3 +139,25 @@ class TorchExpertTransfer:
                     parameters.append((destination_ptr, source, expert_bytes, direction))
                 previous_source = allocation
         return parameters
+
+    @staticmethod
+    def _cpu_storage_bytes(tensor):
+        return torch.empty(0, dtype=torch.uint8, device="cpu").set_(
+            tensor.untyped_storage(), 0, (tensor.untyped_storage().nbytes(),), (1,)
+        )
+
+    @staticmethod
+    def _copy_cpu_native(provider, destination_weights, expert_loads, resident_weights, resident_loads):
+        for name, tensor in destination_weights.items():
+            expert_bytes = provider.field_layout(name).expert_bytes
+            destination = TorchExpertTransfer._cpu_storage_bytes(tensor)
+            for expert_id, slot in expert_loads:
+                destination.narrow(0, slot * expert_bytes, expert_bytes).copy_(
+                    provider.source(expert_id, name).byte_view
+                )
+            if resident_loads:
+                resident = TorchExpertTransfer._cpu_storage_bytes(resident_weights[name])
+                for source_slot, destination_slot in resident_loads:
+                    destination.narrow(0, destination_slot * expert_bytes, expert_bytes).copy_(
+                        resident.narrow(0, source_slot * expert_bytes, expert_bytes)
+                    )

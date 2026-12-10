@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+from .global_store.types import ExpertByteSpan, NativeExpertLayout
+
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
     from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
@@ -40,17 +42,40 @@ class PreparedExpertTensor:
     data: torch.Tensor
     expert_bytes: int
     extra_data: tuple[torch.Tensor, ...] = ()
+    layout: NativeExpertLayout | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.expert_bytes) is not int or self.expert_bytes <= 0:
+            raise ValueError("prepared expert_bytes must be a positive integer")
+        if self.layout is not None and self.layout.expert_bytes != self.expert_bytes:
+            raise ValueError("prepared expert byte count differs from its native layout")
+        chunks = (self.data, *self.extra_data)
+        for index, chunk in enumerate(chunks):
+            if (
+                chunk.ndim != 2
+                or chunk.shape[0] < 1
+                or chunk.shape[1] != self.expert_bytes
+                or chunk.shape[0] > self.data.shape[0]
+                or (index < len(chunks) - 1 and chunk.shape[0] != self.data.shape[0])
+            ):
+                raise ValueError("prepared expert chunks must contain uniform byte rows, with only a shorter tail")
+            ExpertByteSpan(chunk, 0, chunk.numel())
 
     @property
     def num_experts(self) -> int:
-        if not self.extra_data:
-            return self.data.shape[0]
-        return self.data.shape[0] * len(self.extra_data) + self.extra_data[-1].shape[0]
+        return sum(chunk.shape[0] for chunk in (self.data, *self.extra_data))
 
     def source_chunk(self, expert_id: int) -> tuple[torch.Tensor, int]:
+        # expert_id here is an owner-local row. Global IDs are resolved by the store.
+        if type(expert_id) is not int or not 0 <= expert_id < self.num_experts:
+            raise ValueError("prepared expert row is outside the canonical shard")
         chunk_id, row = divmod(expert_id, self.data.shape[0])
         chunk = self.data if chunk_id == 0 else self.extra_data[chunk_id - 1]
         return chunk, row
+
+    def source_span(self, local_row: int) -> ExpertByteSpan:
+        chunk, row = self.source_chunk(local_row)
+        return ExpertByteSpan(chunk, row * self.expert_bytes, self.expert_bytes)
 
 
 class ExpertWeightView:

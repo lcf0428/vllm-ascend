@@ -1,4 +1,4 @@
-"""Host LRC history and eviction ordering for single-worker expert paging."""
+"""Host LRC history and eviction ordering for expert paging."""
 
 from collections import deque
 from collections.abc import Sequence

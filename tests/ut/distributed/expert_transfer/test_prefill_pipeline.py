@@ -5,6 +5,7 @@ import pytest
 
 from vllm_ascend.distributed.expert_transfer import expert_offload_manager as mod
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import prepare_batch
+from vllm_ascend.distributed.expert_transfer.global_store.owner import ExpertOwnerLayout
 
 
 class Task:
@@ -57,6 +58,8 @@ def make_pool(monkeypatch, layers=4):
             resident={},
             slot_to_expert=(0,),
             num_experts=4,
+            num_owned_experts=4,
+            owner_layout=ExpertOwnerLayout(4),
         )
         for i in range(layers)
     ]

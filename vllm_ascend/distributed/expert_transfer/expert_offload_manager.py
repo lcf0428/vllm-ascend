@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
 from itertools import takewhile
@@ -14,10 +15,15 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
-from .expert_offload_config import validate_expert_offload_layer
+from .expert_offload_config import ExpertOffloadTopology, validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
 from .expert_weight_transfer import TorchExpertTransfer
+from .global_routing import RankRoutingSnapshot, merge_rank_routes
+from .global_store.owner import ExpertOwnerLayout
+from .global_store.provider import ExpertSourceProvider, LocalExpertSourceProvider
+from .global_store.types import ExpertByteSpan, ExpertLayerKey, NativeExpertLayout
 from .lrc_policy import LRCExpertCachePolicy
+from .multi_card_planner import ExpertResidency, Placement, plan_placement
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
@@ -38,7 +44,9 @@ class MXFPExpertAdapter:
         self.activation = layer.activation
 
     def load_experts(self, host_store, expert_ids, device) -> dict[str, torch.Tensor]:
-        expert_indices = torch.tensor(expert_ids, dtype=torch.long, device="cpu")
+        expert_indices = torch.tensor(
+            [host_store.owner_layout.local_row(expert_id) for expert_id in expert_ids], dtype=torch.long, device="cpu"
+        )
         temporary_layer = torch.nn.Module()
         temporary_layer.activation = self.activation
         for name in self.tensor_names:
@@ -51,7 +59,8 @@ class MXFPExpertAdapter:
     def allocate_weights(self, host_store, num_experts, device) -> dict[str, torch.Tensor]:
         """Allocate once through the native scheme using a bounded raw prototype."""
         if not host_store.prepared:
-            return self.load_experts(host_store, range(num_experts), device)
+            start = host_store.owner_layout.expert_ids.start
+            return self.load_experts(host_store, range(start, start + num_experts), device)
         temporary_layer = torch.nn.Module()
         temporary_layer.activation = self.activation
         for name in self.tensor_names:
@@ -63,20 +72,31 @@ class MXFPExpertAdapter:
 
 
 class HostExpertStore:
-    """Owned checkpoint tensors and prepared physical bytes."""
+    """One fixed canonical owner shard; NPU cache changes never reassign it."""
 
-    def __init__(self, layer, names: tuple[str, ...]):
+    def __init__(self, layer, names: tuple[str, ...], *, owner_layout: ExpertOwnerLayout | None = None):
         self.names = names
-        self.num_experts = layer.local_num_experts
+        self.owner_layout = owner_layout or ExpertOwnerLayout(layer.local_num_experts)
+        self.num_experts = self.owner_layout.num_owned_experts
+        if layer.local_num_experts != self.num_experts:
+            raise ValueError("checkpoint local_num_experts differs from the canonical owner shard")
         self.tensors: dict[str, torch.Tensor] = {}
         self.prepared: dict[str, PreparedExpertTensor] = {}
         self.prototypes: dict[str, torch.Tensor] = {}
 
     def copy_from_layer(self, layer, *, pin_memory: bool = True) -> None:
+        tensors = {}
         for name in self.names:
             tensor = getattr(layer, name).detach()
+            if tensor.device.type != "cpu" or tensor.ndim < 1 or tensor.shape[0] != self.num_experts:
+                raise ValueError(f"checkpoint field {name} must contain exactly this rank's canonical CPU shard")
             # Own the CPU bytes independently of the checkpoint mmap.
-            self.tensors[name] = tensor.pin_memory() if pin_memory else tensor.clone()
+            tensors[name] = tensor.pin_memory() if pin_memory else tensor.clone()
+        self.tensors = tensors
+
+    def source(self, expert_id: int, name: str) -> ExpertByteSpan:
+        """Resolve a global logical expert to an exact owner-local native span."""
+        return self.prepared[name].source_span(self.owner_layout.local_row(expert_id))
 
     def convert_to_native_layout(self, adapter, device) -> None:
         """Convert each expert once, retaining its complete physical storage on CPU.
@@ -91,7 +111,7 @@ class HostExpertStore:
         import torch_npu
 
         prepared: dict[str, PreparedExpertTensor] = {}
-        for expert_id in range(self.num_experts):
+        for local_row, expert_id in enumerate(self.owner_layout.expert_ids):
             expert_weights = adapter.load_experts(self, (expert_id,), device)
             # Loading only: complete format conversion before reading its storage.
             torch.npu.current_stream(device).synchronize()
@@ -106,9 +126,18 @@ class HostExpertStore:
                 expert_bytes = int(torch_npu.get_storage_size(tensor)) * tensor.element_size()
                 if not 0 < expert_bytes <= tensor.untyped_storage().nbytes():
                     raise ValueError(f"invalid native storage size for {name} of expert {expert_id}: {expert_bytes}")
-                if expert_id > 0 and expert_bytes != prepared[name].expert_bytes:
+                if local_row > 0 and expert_bytes != prepared[name].expert_bytes:
                     raise ValueError(f"inconsistent native expert storage size for {name} of expert {expert_id}")
-                if expert_id == 0:
+                layout = NativeExpertLayout(
+                    shape=tuple(tensor.shape[1:]),
+                    stride=tuple(tensor.stride()[1:]),
+                    dtype=str(tensor.dtype),
+                    storage_format=torch_npu.get_npu_format(tensor),
+                    expert_bytes=expert_bytes,
+                )
+                if local_row > 0 and layout != prepared[name].layout:
+                    raise ValueError(f"inconsistent native expert layout for {name} of expert {expert_id}")
+                if local_row == 0:
                     # The host allocator rounds large pinned allocations up to a
                     # power of two. Splitting 288 experts into 32-expert chunks
                     # avoids reserving space for 512 experts in every GLM layer.
@@ -125,9 +154,10 @@ class HostExpertStore:
                         data=host_chunks[0],
                         expert_bytes=expert_bytes,
                         extra_data=host_chunks[1:],
+                        layout=layout,
                     )
                 # ACL reads the storage as bytes, never interpreting NZ as ND.
-                chunk, row = prepared[name].source_chunk(expert_id)
+                chunk, row = prepared[name].source_chunk(local_row)
                 error = acl.rt.memcpy(
                     chunk[row].data_ptr(),
                     expert_bytes,
@@ -154,6 +184,9 @@ class LayerOffloadBinding:
         quant_scheme,
         expert_offload_config,
         *,
+        topology: ExpertOffloadTopology | None = None,
+        ep_rank: int = 0,
+        layer_key: ExpertLayerKey | None = None,
         cache_recent_window: int = 32,
         cache_ema_beta: float = 0.9,
         cache_recent_weight: float = 1.0,
@@ -177,18 +210,51 @@ class LayerOffloadBinding:
         if not isinstance(cache_stats_log_interval, int) or cache_stats_log_interval < 0:
             raise ValueError("cache_stats_log_interval must be a non-negative integer")
 
-        validate_expert_offload_layer(expert_offload_config, layer.local_num_experts, layer.top_k)
+        global_mode = expert_offload_config.host_storage.mode == "global_sharded"
+        if global_mode and (topology is None or layer_key is None):
+            raise ValueError("global_sharded binding requires an explicit topology and model/role/layer namespace")
+        if not global_mode and topology is not None and topology.expert_parallel_size != 1:
+            raise ValueError("local Host storage requires a single canonical owner")
+        num_experts = layer.global_num_experts if global_mode else layer.local_num_experts
+        validate_expert_offload_layer(
+            expert_offload_config,
+            num_experts,
+            layer.top_k,
+            topology=topology,
+            num_local_experts=layer.local_num_experts,
+        )
+        self.owner_layout = ExpertOwnerLayout(
+            num_experts, topology.expert_parallel_size if topology is not None else 1, ep_rank
+        )
+        if global_mode:
+            native_map = layer.expert_map_manager
+            if (
+                native_map.ep_size != self.owner_layout.ep_size
+                or native_map.ep_rank != self.owner_layout.ep_rank
+                or native_map.global_num_experts != num_experts
+                or native_map.local_num_experts != self.owner_layout.num_owned_experts
+            ):
+                raise ValueError("native checkpoint expert map differs from the canonical EP owner layout")
+            if native_map.placement_strategy != "linear" or native_map.tp_size != 1:
+                raise ValueError("canonical Host shards require linear placement and complete experts (expert TP=1)")
+            if native_map.num_fused_shared_experts:
+                raise ValueError("canonical Host shards do not include fused shared experts")
+        self.layer_key = layer_key or ExpertLayerKey("worker-local", "backbone", layer.layer_name)
+        if self.layer_key.layer_name != layer.layer_name:
+            raise ValueError("expert source namespace must match the bound layer name")
         if layer.moe_config.is_sequence_parallel or layer.moe_config.has_bias:
             raise ValueError(
                 "expert offload has no slot transfer/dispatch support for sequence-parallel or biased experts"
             )
         self.layer_name = layer.layer_name
-        self.num_experts = layer.local_num_experts
+        self.num_experts = self.owner_layout.num_experts
+        self.num_owned_experts = self.owner_layout.num_owned_experts
         self.num_slots = expert_offload_config.num_device_experts
         self.top_k = layer.top_k
         self.device = torch.device(layer.moe_config.device)
         self.adapter = MXFPExpertAdapter(layer, quant_scheme)
-        self.host_store = HostExpertStore(layer, self.adapter.tensor_names)
+        self.host_store = HostExpertStore(layer, self.adapter.tensor_names, owner_layout=self.owner_layout)
+        self.source_provider: ExpertSourceProvider = LocalExpertSourceProvider(self.host_store, self.layer_key)
         self.slot_to_expert: tuple[int, ...]
         self.manager: ExpertOffloadManager | None = None
         self._uses_dspark_expert_pool = False
@@ -198,7 +264,7 @@ class LayerOffloadBinding:
         self.lrc = LRCExpertCachePolicy(
             num_layers=1,
             num_experts=self.num_experts,
-            cache_size=self.num_slots,
+            cache_size=self.owner_layout.ep_size * self.num_slots,
             topk=self.top_k,
             recent_window=cache_recent_window,
             ema_beta=cache_ema_beta,
@@ -221,7 +287,8 @@ class LayerOffloadBinding:
 
     def initialize_storage(self, layer) -> None:
         self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu")
-        self.resident = self.adapter.load_experts(self.host_store, range(self.num_slots), self.device)
+        initial_experts = tuple(self.owner_layout.expert_ids[: self.num_slots])
+        self.resident = self.adapter.load_experts(self.host_store, initial_experts, self.device)
         if self.device.type == "npu":
             torch.npu.current_stream(self.device).synchronize()
             self.host_store.convert_to_native_layout(self.adapter, self.device)
@@ -240,9 +307,11 @@ class LayerOffloadBinding:
         # Preserve Parameter objects and their loader metadata.
         for name, tensor in self.resident.items():
             getattr(layer, name).data = tensor
-        self.slot_to_expert = tuple(range(self.num_slots))
+        self.slot_to_expert = initial_experts
 
     def prepare(self, layer, topk_ids, topk_weights=None):
+        if self.owner_layout.ep_size > 1:
+            raise NotImplementedError("distributed expert dispatch and residency commit are not implemented yet")
         # Loading attaches the manager and creates the map before any forward.
         manager = cast(ExpertOffloadManager, self.manager)
         mapping = cast(ExpertMapBuffer, self.mapping)
@@ -316,6 +385,36 @@ class LayerOffloadBinding:
             slot_to_expert[slot] = expert_id
         return tuple(slot_to_expert), expert_loads
 
+    def plan_global_expert_loads(
+        self, snapshots: Sequence[RankRoutingSnapshot], previous: ExpertResidency
+    ) -> Placement:
+        """Observe one complete global round and propose residency, without I/O.
+
+        The caller supplies the last globally committed snapshot. Transport,
+        all-rank READY, rollback/fatal handling, and publication belong to the
+        distributed coordinator; prepare() remains guarded until those exist.
+        """
+        if (
+            previous.layer_key != self.layer_key
+            or previous.num_experts != self.num_experts
+            or previous.ep_size != self.owner_layout.ep_size
+            or previous.num_slots != self.num_slots
+        ):
+            raise ValueError("previous global residency differs from the bound layer namespace or geometry")
+        if previous.per_rank_experts[self.owner_layout.ep_rank] != self.slot_to_expert:
+            raise ValueError("previous global residency differs from this rank's committed local slots")
+        routes = merge_rank_routes(
+            snapshots, ep_size=self.owner_layout.ep_size, num_experts=self.num_experts, top_k=self.top_k
+        )
+        routes.observe_lrc(self.lrc)
+        # Rank all global experts with the existing bulk LRC implementation:
+        # score, last-used step, then expert ID. Do not introduce an old policy
+        # API or approximate per-token EMA/window semantics with route counts.
+        eviction_order = self.lrc.choose_victims(
+            0, dict(enumerate(range(self.num_experts))), protected=set(), count=self.num_experts
+        )
+        return plan_placement(routes.counts, previous, eviction_order=eviction_order)
+
     def record_cache_stats(self, observed, previous_residents, loads: int, *, full_pool: bool = False) -> None:
         """Count unique actual experts; full-pool calls have separate accounting."""
         if observed is None or self.cache_stats_log_interval == 0:
@@ -343,9 +442,49 @@ class LayerOffloadBinding:
                 self.cache_h2d_bytes,
             )
 
+    def set_source_provider(self, provider: ExpertSourceProvider) -> None:
+        """Attach validated canonical sources without changing owner or slot maps."""
+        if (
+            provider.layer_key != self.layer_key
+            or provider.num_experts != self.num_experts
+            or provider.ep_size != self.owner_layout.ep_size
+        ):
+            raise ValueError("expert source provider has a different namespace or canonical owner layout")
+        if not self.host_store.prepared or not provider.is_prepared:
+            raise ValueError("expert source providers can only be attached after native preparation")
+        if set(provider.tensor_names) != set(self.host_store.prepared) or any(
+            provider.field_layout(name) != item.layout for name, item in self.host_store.prepared.items()
+        ):
+            raise ValueError("expert source provider has incompatible native tensor layouts")
+        self.source_provider = provider
+
     def load_resident(self, slot_to_expert, expert_loads) -> None:
         """Update slots and their map after every weight/scale copy completes."""
-        TorchExpertTransfer.copy_experts(self.adapter, self.host_store, self.resident, expert_loads, self.device)
+        slot_to_expert = tuple(slot_to_expert)
+        if len(slot_to_expert) != self.num_slots or len(set(slot_to_expert)) != self.num_slots:
+            raise ValueError("resident map must contain one distinct global expert per local slot")
+        for expert_id in slot_to_expert:
+            self.owner_layout.owner_of(expert_id)
+        if any(
+            type(slot) is not int or not 0 <= slot < self.num_slots or slot_to_expert[slot] != expert_id
+            for expert_id, slot in expert_loads
+        ):
+            raise ValueError("resident loads must agree with the proposed global expert-to-slot map")
+        changed = {
+            (expert_id, slot)
+            for slot, expert_id in enumerate(slot_to_expert)
+            if self.slot_to_expert[slot] != expert_id
+        }
+        if not changed.issubset(expert_loads):
+            raise ValueError("resident map changes require a load for every changed slot")
+        TorchExpertTransfer.copy_experts(
+            self.adapter,
+            self.host_store,
+            self.resident,
+            expert_loads,
+            self.device,
+            source_provider=self.source_provider,
+        )
         self.slot_to_expert = slot_to_expert
         cast(ExpertMapBuffer, self.mapping).update(slot_to_expert)
 
@@ -402,7 +541,7 @@ class LayerOffloadBinding:
 
 
 class FullExpertPool:
-    """Reuse two full-layer buffers, prefetching on a separate stream."""
+    """Reuse two complete canonical owner-shard buffers with prefetch."""
 
     def __init__(self):
         self.tensors: dict[str, torch.Tensor] = {}
@@ -428,7 +567,7 @@ class FullExpertPool:
         # Allocate in the scheme's native format, including scale strides.
         self.buffers = [
             first_binding.adapter.allocate_weights(
-                first_binding.host_store, first_binding.num_experts, first_binding.device
+                first_binding.host_store, first_binding.num_owned_experts, first_binding.device
             )
             for _ in range(2)
         ]
@@ -443,7 +582,7 @@ class FullExpertPool:
             import torch_npu
 
         return (
-            binding.num_experts,
+            binding.owner_layout,
             binding.adapter.quant_scheme.quant_type,
             {
                 name: (
@@ -501,7 +640,14 @@ class FullExpertPool:
             return 0
         resident_ids = set(binding.slot_to_expert)
         host_loads = tuple(
-            (expert_id, expert_id) for expert_id in range(binding.num_experts) if expert_id not in resident_ids
+            (expert_id, binding.owner_layout.local_row(expert_id))
+            for expert_id in binding.owner_layout.expert_ids
+            if expert_id not in resident_ids
+        )
+        resident_loads = tuple(
+            (slot, binding.owner_layout.local_row(expert_id))
+            for slot, expert_id in enumerate(binding.slot_to_expert)
+            if binding.owner_layout.owns(expert_id)
         )
         # Invalidate before submission: even a partial transfer destroys the old layer.
         self.owners[slot] = None
@@ -512,7 +658,7 @@ class FullExpertPool:
             host_loads,
             binding.device,
             resident_weights=binding.resident,
-            resident_loads=tuple(enumerate(binding.slot_to_expert)),
+            resident_loads=resident_loads,
             stream=stream,
         )
         self.owners[slot] = binding

@@ -114,3 +114,20 @@ def test_native_storage_rejects_inconsistent_expert_sizes_before_copy(native_run
     assert copy.call_args.args[1] == 48
     assert store.prepared == {}
     assert "weight" in store.tensors
+
+
+def test_native_preparation_rejects_equal_bytes_with_different_expert_layouts(native_runtime):
+    sources = (
+        torch.arange(12, dtype=torch.float32).reshape(1, 2, 6),
+        torch.arange(12, dtype=torch.float32).reshape(1, 3, 4),
+    )
+    adapter = SimpleNamespace(load_experts=lambda _, ids, device: {"weight": sources[ids[0]]})
+    store = HostExpertStore(SimpleNamespace(local_num_experts=2), ("weight",))
+    store.tensors["weight"] = sources[0].expand(2, -1, -1).clone()
+    native_runtime.calls.clear()
+    with pytest.raises(ValueError, match="inconsistent native expert layout.*weight.*expert 1"):
+        store.convert_to_native_layout(adapter, "cpu")
+    assert store.prepared == {} and store.prototypes == {}
+    assert "weight" in store.tensors
+    # Only the first, validated expert was copied; no malformed source was published.
+    assert sum(isinstance(call, tuple) for call in native_runtime.calls) == 1

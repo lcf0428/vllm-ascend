@@ -76,24 +76,93 @@ The following table lists additional configuration options available in vLLM Asc
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_offload_config` | dict | `{}` | MoE expert offload with per-worker capacity and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-Single-device expert offload keeps part of the MoE expert weights in CPU memory
-and loads selected experts onto the device. It requires ModelRunner V2, compatible
-quantized expert layers, and Ascend 950 hardware. Tensor, data, pipeline, expert,
-and context parallelism are not supported by this offload path.
+Expert offload keeps part of the MoE expert weights in CPU memory and loads
+selected experts onto the device. It requires ModelRunner V2, compatible A5
+W4A8MXFP or W8A8MXFP expert layers, and Ascend 950 hardware.
+
+The runnable path remains single-worker. Static-EP owner shards, native source
+providers, process-local publication validation and the deterministic global planner
+with ordered LRC observation are implemented, but distributed bootstrap, transport,
+READY agreement and dispatch are not implemented yet. Selecting `host_storage.mode="global_sharded"`
+raises a startup error rather than entering the single-worker runtime.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
-| `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
+| `num_device_experts` | int or null | `null` | Required when enabled; a positive number of resident slots **per layer per EP worker**. It is never a global capacity. In the runnable single-worker path, `top_k <= num_device_experts < num_experts`. |
+| `host_storage` | object | `{"mode":"local"}` | Typed canonical Host ownership configuration. Unknown nested keys are rejected. |
+| `host_storage.mode` | `"local"` or `"global_sharded"` | `"local"` | `local` keeps existing single-worker ownership. `global_sharded` defines one fixed canonical owner shard per EP worker, requires enabled offload, explicit EP and uniform linear placement; currently rejected at runtime startup. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+
+Existing configurations remain valid without `host_storage`. For ordinary
+single-worker offload with native routing:
+
+```json
+{"expert_offload_config":{"enabled":true,"num_device_experts":84}}
+```
+
+**Topology and capacity contract**
+
+TP, global DP, and EP come from upstream parallel configuration, not duplicate
+offload keys. All modes require PP=PCP=DCP=1 and reject EPLB, elastic EP, and DBO.
+The topology resolver does not initialize process groups or validate actual
+weight layouts; group membership and full-expert native layouts must be checked
+when distributed execution is implemented.
+
+| Host mode | Topology contract | Runtime availability |
+| ---- | ---- | ---- |
+| `local` | TP=DP=1, EP disabled | Existing single-worker runtime |
+| `global_sharded` | TP=1, DP>=1, EP enabled | Configuration contract only; startup rejects it |
+| `global_sharded` | TP>=1, DP=1, EP enabled | Configuration contract only; startup rejects it |
+| Either | TP>1 and DP>1 together, or PP/PCP/DCP>1 | Rejected |
+
+Let `E` be global logical experts, `P=TP*DP` the static EP worker count,
+and `S=num_device_experts` the resident slots on each worker. Global capacity is
+`C=P*S`; the layer contract requires `top_k <= C < E`. Canonical ownership
+currently assumes uniform shards, so `E % P == 0` and each owner holds `E/P`
+experts. An owner's Host shard and its NPU resident cache are different concepts.
+Changing `num_device_experts` changes only the resident capacity; it does not
+change the `E/P` Host shard or complete owner-pool rows. Canonical shards require
+the existing upstream `expert_placement_strategy="linear"` (default) and complete
+experts with expert-internal TP=1; round-robin placement is rejected.
+
+For example, `E=256`, EP=4, and `num_device_experts=32` mean 64 canonical
+Host experts and 32 resident slots per worker, with 128 global resident slots.
+Do not divide the per-worker setting by EP again. In the old source branch
+where 128 described the global budget, migrate it to 32 per worker.
+
+The distributed topology contract can be inspected in unit tests using:
+
+```json
+{
+  "expert_offload_config": {
+    "enabled": true,
+    "num_device_experts": 32,
+    "host_storage": {"mode": "global_sharded"}
+  }
+}
+```
+
+This example is not yet a runnable multi-card configuration. There is no separate
+`enable_multi_card`, EP-size override, or global-capacity switch.
+Transport/backing/graph backend keys from the source branch remain unsupported
+and are rejected rather than silently ignored. Graph execution still uses the
+existing upstream compilation configuration; no duplicate graph switch is added.
+Cache tuning remains internal to `LayerOffloadBinding`.
+
+The configuration regression and later hardware validation plan is documented in
+[Expert offload topology validation](../../developer_guide/Design_Documents/expert_offload_topology.md).
+The [Host ownership and NPU residency design](../../developer_guide/Design_Documents/expert_offload_storage.md)
+describes native byte sources, owner pools, provider validation and CPU tests.
+This storage separation adds no additional-config keys or environment variables.
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
 choices can change generated text and model accuracy. Both routing fields must be
