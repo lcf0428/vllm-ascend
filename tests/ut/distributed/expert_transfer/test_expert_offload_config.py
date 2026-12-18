@@ -3,7 +3,11 @@ from dataclasses import FrozenInstanceError, asdict
 from types import SimpleNamespace
 
 import pytest
+import torch
 from pydantic import TypeAdapter
+from safetensors.torch import save_file
+from vllm.config import EngramConfig, LoadConfig
+from vllm.model_executor.model_loader import get_model_loader
 
 from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig, ExpertOffloadHostStorageConfig
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
@@ -12,6 +16,8 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
     validate_expert_offload_config,
     validate_expert_offload_layer,
 )
+from vllm_ascend.model_loader.engram_ssd_loader import assert_external_tables_complete
+from vllm_ascend.model_loader.engram_ssd_prepare import prepare_ssd_config
 
 
 @pytest.fixture(autouse=True)
@@ -121,6 +127,91 @@ def test_async_multi_request_and_checkpoint_drafting(method, async_scheduling):
             ),
         )
     validate_expert_offload_config(ExpertOffloadConfig(enabled=True, num_device_experts=68), vc, ac)
+
+
+def test_single_worker_ssd_loader_keeps_expert_offload_guards():
+    vc, ac = make_configs()
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=32)
+    vc.load_config.load_format = "ascend_engram_ssd"
+    ac.engram_ssd = SimpleNamespace(enabled=False)
+    with pytest.raises(ValueError, match="per-expert"):
+        validate_expert_offload_config(config, vc, ac)
+    ac.engram_ssd.enabled = True
+    validate_expert_offload_config(config, vc, ac)
+    vc.load_config.load_format = "dummy"
+    with pytest.raises(ValueError, match="per-expert"):
+        validate_expert_offload_config(config, vc, ac)
+    vc.load_config.load_format = "ascend_engram_ssd"
+    vc.offload_config.uva.cpu_offload_gb = 1
+    with pytest.raises(ValueError, match="generic CPU"):
+        validate_expert_offload_config(config, vc, ac)
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_single_worker_ssd_and_experts_from_mixed_checkpoint(tmp_path, graph):
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+    vc, _ = make_configs()
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    hf = vc.model_config.hf_text_config
+    hf.model_type = "deepseek_v41_text"
+    hf.engram_layer_ids = [1, 14]
+    hf.engram_num_embeddings = [64, 128]
+    hf.engram_head_dim, hf.engram_n_heads, hf.engram_max_ngram_size = 256, 8, 4
+    expected = {}
+    for layer, rows in zip(hf.engram_layer_ids, hf.engram_num_embeddings):
+        prefix = f"layers.{layer}"
+        other = {
+            f"{prefix}.mlp.experts.0.w1.weight": torch.tensor([layer]),
+            f"{prefix}.engram.q_weight": torch.tensor([layer + 1]),
+        }
+        expected.update(other)
+        tensors = {
+            **other,
+            f"{prefix}.engram.embed.weight": torch.zeros(rows, 256, dtype=torch.float8_e4m3fn),
+            f"{prefix}.engram.embed.scale": torch.full((rows, 8), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+        }
+        save_file(tensors, checkpoint / f"model-{layer}.safetensors")
+    vc.model_config.model = str(checkpoint)
+    vc.model_config.architecture = "DeepseekV41ForCausalLM"
+    vc.parallel_config.use_ubatching = False
+    vc.scheduler_config.max_num_batched_tokens = 2048
+    vc.model_config.enforce_eager = not graph
+    vc.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY if graph else CUDAGraphMode.NONE,
+        max_cudagraph_capture_size=1 if graph else 0,
+    )
+    vc.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=False)
+    vc.load_config = LoadConfig(load_format="auto", use_tqdm_on_load=False)
+    vc.additional_config = {
+        "expert_offload_config": {"enabled": True, "num_device_experts": 32, "host_storage": {"mode": "local"}},
+        "engram_ssd": {
+            "path": str(tmp_path / "ssd"),
+            "host_memory_bytes": 512 * 1024**2,
+            "threads_per_disk": 1,
+            "queue_depth": 4,
+            "io_cpu_list": [],
+            "layerwise_overlap": True,
+            "prefill_lookahead": False,
+        },
+        "multistream_engram_overlap": False,
+        "multistream_overlap_shared_expert": False,
+        "enable_fused_mc2": 0,
+    }
+    prepare_ssd_config(vc)
+    ac = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **vc.additional_config)
+    assert ac.engram_ssd.enabled and ac.expert_offload_config.enabled
+    assert ac._validate_engram_ssd_cross_config(vc, vc.engram_config) == []
+    validate_expert_offload_config(ac.expert_offload_config, vc, ac)
+    validate_expert_offload_layer(ac.expert_offload_config, 384, 6)
+    loader = get_model_loader(vc.load_config)
+    weights = dict(loader._get_weights_iterator(loader.Source(str(checkpoint), None)))
+    assert weights.keys() == expected.keys()
+    for key, tensor in expected.items():
+        torch.testing.assert_close(weights[key], tensor)
+    assert_external_tables_complete(str(checkpoint), hf.engram_layer_ids)
 
 
 def test_full_decode_graph_configuration():

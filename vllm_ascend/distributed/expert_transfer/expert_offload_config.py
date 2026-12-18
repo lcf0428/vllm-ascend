@@ -202,7 +202,12 @@ def validate_expert_offload_config(
     weight_offload_config = vllm_config.offload_config
     if weight_offload_config.uva.cpu_offload_gb or weight_offload_config.prefetch.offload_group_size:
         raise ValueError("expert offload cannot be combined with generic CPU weight offload")
-    if str(vllm_config.load_config.load_format) not in ("auto", "safetensors", "pt"):
+    # The SSD loader filters only the Engram tables. Expert tensors still
+    # pass through the usual per-expert loader and completeness checks.
+    load_format = str(vllm_config.load_config.load_format)
+    ssd = getattr(ascend_config, "engram_ssd", None)
+    ssd_loader = load_format == "ascend_engram_ssd" and ssd is not None and ssd.enabled
+    if load_format not in ("auto", "safetensors", "pt") and not ssd_loader:
         raise ValueError(
             "expert offload requires per-expert checkpoint loading and completeness tracking; "
             "use auto, safetensors, or pt checkpoint loading"
